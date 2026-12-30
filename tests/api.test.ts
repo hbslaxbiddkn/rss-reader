@@ -193,6 +193,37 @@ describe('RSS Reader End-to-End API & Storage Suite', () => {
     assert.equal(typeof det.body.item.content, 'string');
   });
 
+  it('searches keywords strictly within group media without leaking outside sources', async () => {
+    const groupsRes = await api('/api/groups');
+    assert.equal(groupsRes.status, 200);
+    const gameGroup = groupsRes.body.items.find(
+      (g: { id: string; mediaIds: string[] }) => g.id === 'official:3' && g.mediaIds.length > 0
+    );
+    assert.ok(gameGroup, 'expected official:3 group with explicit mediaIds');
+    const allowed = new Set<string>(gameGroup.mediaIds.map(String));
+
+    const search1 = await api(`/api/feed?groupId=official:3&search=${encodeURIComponent('游戏')}&limit=15`);
+    assert.equal(search1.status, 200);
+    assert.ok(search1.body.items.length > 0, 'expected matches inside game group');
+    for (const item of search1.body.items) {
+      assert.ok(allowed.has(String(item.sourceId)), `leaked outside sourceId=${item.sourceId}`);
+      assert.ok(
+        `${item.title} ${item.source}`.toLowerCase().includes('游戏'),
+        `item did not match search term: ${item.title}`
+      );
+    }
+    if (search1.body.nextCursor) {
+      const search2 = await api(
+        `/api/feed?groupId=official:3&search=${encodeURIComponent('游戏')}&limit=15&cursor=${encodeURIComponent(search1.body.nextCursor)}`
+      );
+      assert.equal(search2.status, 200);
+      assert.notEqual(search2.body.nextCursor, search1.body.nextCursor);
+      for (const item of search2.body.items) {
+        assert.ok(allowed.has(String(item.sourceId)), `page 2 leaked outside sourceId=${item.sourceId}`);
+      }
+    }
+  });
+
   it('manages custom groups and dual-layer pinned groups', async () => {
     const created = await api('/api/groups/custom', {
       method: 'POST',

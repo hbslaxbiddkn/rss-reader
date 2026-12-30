@@ -898,6 +898,7 @@ export const nativeDriver = {
     cursor?: string;
     media?: string;
     keyword?: string;
+    search?: string;
   }) {
     let media = params.media;
     let keyword = params.keyword;
@@ -911,6 +912,19 @@ export const nativeDriver = {
       media = group.mediaIds.length > 0 ? group.mediaIds.join(',') : undefined;
       keyword = group.keywords.length > 0 ? group.keywords.join(',') : undefined;
     }
+
+    const searchRaw = (params.search || '').trim();
+    const searchTerms = searchRaw
+      ? searchRaw
+          .toLowerCase()
+          .split(/[\s,，]+/)
+          .filter(Boolean)
+      : [];
+    const matchesSearch = (title: string, source: string) => {
+      if (searchTerms.length === 0) return true;
+      const hay = `${title} ${source}`.toLowerCase();
+      return searchTerms.every((t) => hay.includes(t));
+    };
 
     const limit = params.limit || 25;
     const rawMediaList = (media ? media.split(',').filter(Boolean) : []).filter(
@@ -939,7 +953,9 @@ export const nativeDriver = {
         }
       }
       let rows = await nativeStorage.listCustomRssItems(customMediaIds);
-      if (kwList.length > 0) {
+      if (searchTerms.length > 0) {
+        rows = rows.filter((r) => matchesSearch(r.title, r.sourceName));
+      } else if (kwList.length > 0) {
         rows = rows.filter((r) => kwList.some((k) => `${r.title} ${r.sourceName}`.toLowerCase().includes(k)));
       }
       customFeedItems = rows.map((r) => ({
@@ -969,12 +985,79 @@ export const nativeDriver = {
       };
     }
 
+    // Scoped fast media-stream search: never pass keyword+media (upstream does SQL OR & ~15s full scan)
+    if (searchTerms.length > 0 && upstreamMediaIds.length > 0) {
+      const targetMatches = Math.min(Math.max(limit, 15), 25);
+      const maxScanPages = 8;
+      const mediaParam = upstreamMediaIds.join(',');
+      let scanCursor = params.cursor && !params.cursor.startsWith('rss:') ? params.cursor : undefined;
+      let exhausted = false;
+      const matched: FeedItem[] = [];
+      const seen = new Set<string>();
+
+      for (let page = 0; page < maxScanPages; page++) {
+        const raw = await httpGetJson<Array<Record<string, unknown>>>('/feed', {
+          limit: 50,
+          id: scanCursor,
+          media: mediaParam,
+        });
+        const list = Array.isArray(raw) ? raw : [];
+        if (list.length === 0) {
+          exhausted = true;
+          break;
+        }
+        const lastRawId = String(list[list.length - 1]?.id ?? '');
+        if (!lastRawId || lastRawId === scanCursor) {
+          exhausted = true;
+          break;
+        }
+        scanCursor = lastRawId;
+
+        for (const it of list) {
+          const item: FeedItem = {
+            id: String(it.id ?? ''),
+            title: String(it.title ?? ''),
+            sourceId: String(it.sourceId ?? ''),
+            source: String(it.source ?? ''),
+            img: String(it.img ?? ''),
+            date: String(it.date ?? ''),
+            url: String(it.url ?? ''),
+          };
+          if (!item.id || seen.has(item.id) || isBlockedSource(item.sourceId, item.source)) continue;
+          if (matchesSearch(item.title, item.source)) {
+            seen.add(item.id);
+            matched.push(item);
+          }
+        }
+
+        if (matched.length >= targetMatches) {
+          break;
+        }
+      }
+
+      const merged =
+        customFeedItems.length > 0 && !params.cursor
+          ? [...customFeedItems.filter((c) => !seen.has(c.id)), ...matched].sort(
+              (a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime()
+            )
+          : matched;
+
+      return {
+        ok: true as const,
+        items: merged,
+        nextCursor: exhausted ? null : scanCursor || null,
+        groupName,
+        offlineFallback: false,
+      };
+    }
+
     try {
+      const effectiveKeyword = searchRaw && upstreamMediaIds.length === 0 ? searchRaw : keyword;
       const raw = await httpGetJson<Array<Record<string, unknown>>>('/feed', {
         limit,
         id: params.cursor && !params.cursor.startsWith('rss:') ? params.cursor : undefined,
         media: upstreamMediaIds.length > 0 ? upstreamMediaIds.join(',') : undefined,
-        keyword,
+        keyword: effectiveKeyword,
       });
       const upstreamItems: FeedItem[] = (Array.isArray(raw) ? raw : [])
         .map((it) => ({

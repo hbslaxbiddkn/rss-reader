@@ -117,6 +117,7 @@ const webApi = {
     cursor?: string;
     media?: string;
     keyword?: string;
+    search?: string;
   }) => {
     const qs = new URLSearchParams();
     if (params.groupId) qs.set('groupId', params.groupId);
@@ -124,6 +125,7 @@ const webApi = {
     if (params.cursor) qs.set('cursor', params.cursor);
     if (params.media) qs.set('media', params.media);
     if (params.keyword) qs.set('keyword', params.keyword);
+    if (params.search) qs.set('search', params.search);
     return apiJson<{
       ok: true;
       items: FeedItem[];
@@ -329,7 +331,7 @@ export const api = {
     isNativeApp() ? nativeDriver.resetOfficialGroupOverride(id) : webApi.resetOfficialGroupOverride(id),
   setGroupPinned: (groupId: string, pinned: boolean) =>
     isNativeApp() ? nativeDriver.setGroupPinned(groupId, pinned) : webApi.setGroupPinned(groupId, pinned),
-  getFeed: (params: { groupId?: string; limit?: number; cursor?: string; media?: string; keyword?: string }) =>
+  getFeed: (params: { groupId?: string; limit?: number; cursor?: string; media?: string; keyword?: string; search?: string }) =>
     isNativeApp() ? nativeDriver.getFeed(params) : webApi.getFeed(params),
   getArticle: (articleId: string, opts?: { offline?: boolean; groupId?: string }) =>
     isNativeApp() ? nativeDriver.getArticle(articleId, opts) : webApi.getArticle(articleId, opts),

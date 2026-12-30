@@ -385,6 +385,10 @@ async fn get_feed(
     let mut keywords: Option<Vec<String>> = q.get("keyword").filter(|s| !s.is_empty()).map(|s| {
         s.split(',').filter(|x| !x.is_empty()).map(str::to_string).collect()
     });
+    let search = q
+        .get("search")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let mut group_name = "全部".to_string();
 
     if let Some(ref gid) = group_id {
@@ -397,6 +401,30 @@ async fn get_feed(
             Ok(None) => return json_err(StatusCode::NOT_FOUND, "分组不存在"),
             Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
         }
+    }
+
+    if let Some(ref search_str) = search {
+        if let Some(ref mids) = media_ids {
+            if !mids.is_empty() {
+                let target = limit.clamp(15, 25);
+                return match st
+                    .client
+                    .search_feed_in_media(mids, search_str, cursor.as_deref(), target, 8)
+                    .await
+                {
+                    Ok((items, next_cursor)) => Json(json!({
+                        "ok": true,
+                        "items": items,
+                        "nextCursor": next_cursor,
+                        "groupName": group_name,
+                        "offlineFallback": false
+                    }))
+                    .into_response(),
+                    Err(e) => json_err(StatusCode::BAD_GATEWAY, e),
+                };
+            }
+        }
+        keywords = Some(vec![search_str.clone()]);
     }
 
     match st

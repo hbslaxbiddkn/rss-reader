@@ -345,6 +345,129 @@ export class YinRssClient {
     );
   }
 
+  /**
+   * Fast scoped keyword search strictly within the given mediaIds.
+   * Scans the media-only stream in 50-item pages (~0.5s/page) and filters locally,
+   * avoiding upstream /feed media+keyword SQL OR semantics and 15s full-table scans.
+   */
+  async searchFeedInMedia(options: {
+    mediaIds: string[];
+    search: string;
+    cursorId?: string;
+    targetMatches?: number;
+    maxScanPages?: number;
+  }): Promise<{ items: FeedItem[]; nextCursor: string | null }> {
+    const terms = options.search
+      .trim()
+      .toLowerCase()
+      .split(/[\s,，]+/)
+      .filter(Boolean);
+    const matches = (title: string, source: string) => {
+      if (terms.length === 0) return true;
+      const hay = `${title} ${source}`.toLowerCase();
+      return terms.every((t) => hay.includes(t));
+    };
+
+    const targetMatches = Math.max(1, Math.min(50, Number(options.targetMatches || 20)));
+    const maxScanPages = Math.max(1, Math.min(12, Number(options.maxScanPages || 8)));
+    const cleanedMedia = options.mediaIds.filter((id) => !BLOCKED_SOURCE_IDS.has(id));
+    const customMediaIds = cleanedMedia.filter((id) => id.startsWith('rss:'));
+    const upstreamMediaIds = cleanedMedia.filter((id) => !id.startsWith('rss:'));
+
+    let customMatches: FeedItem[] = [];
+    if (customMediaIds.length > 0 && (!options.cursorId || upstreamMediaIds.length === 0)) {
+      const customSources = customMediaIds
+        .map((id) => this.db.getCustomRssSource(id))
+        .filter((s): s is CustomRssSourceRow => Boolean(s));
+      await Promise.all(
+        customSources.map((s) => this.refreshCustomRssSource(s, !options.cursorId && upstreamMediaIds.length === 0))
+      );
+      const rows = this.db
+        .listCustomRssItems(customMediaIds, 150)
+        .filter((r) => matches(r.title, r.sourceName));
+      customMatches = rows.map((r) => ({
+        id: r.id,
+        title: r.title,
+        sourceId: r.sourceId,
+        source: r.sourceName,
+        img: r.img,
+        date: r.publishedAt,
+        url: r.link,
+      }));
+    }
+
+    if (upstreamMediaIds.length === 0) {
+      let startIdx = 0;
+      if (options.cursorId) {
+        const idx = customMatches.findIndex((x) => x.id === options.cursorId);
+        startIdx = idx >= 0 ? idx + 1 : customMatches.length;
+      }
+      const page = customMatches.slice(startIdx, startIdx + targetMatches);
+      return {
+        items: page,
+        nextCursor: startIdx + targetMatches < customMatches.length && page.length > 0 ? page[page.length - 1].id : null,
+      };
+    }
+
+    const mediaParam = upstreamMediaIds.join(',');
+    let scanCursor = options.cursorId && !options.cursorId.startsWith('rss:') ? options.cursorId : undefined;
+    let exhausted = false;
+    const matched: FeedItem[] = [];
+    const seen = new Set<string>();
+
+    for (let page = 0; page < maxScanPages; page++) {
+      const raw = await this.requestJson<Array<Record<string, unknown>>>('/feed', {
+        limit: 50,
+        id: scanCursor,
+        media: mediaParam,
+      });
+      const list = Array.isArray(raw) ? raw : [];
+      if (list.length === 0) {
+        exhausted = true;
+        break;
+      }
+      const lastRawId = String(list[list.length - 1]?.id ?? '');
+      if (!lastRawId || lastRawId === scanCursor) {
+        exhausted = true;
+        break;
+      }
+      scanCursor = lastRawId;
+
+      for (const it of list) {
+        const item: FeedItem = {
+          id: String(it.id ?? ''),
+          title: String(it.title ?? ''),
+          sourceId: String(it.sourceId ?? ''),
+          source: String(it.source ?? ''),
+          img: String(it.img ?? ''),
+          date: String(it.date ?? ''),
+          url: String(it.url ?? ''),
+        };
+        if (!item.id || seen.has(item.id) || isBlockedSource(item.sourceId, item.source)) continue;
+        if (matches(item.title, item.source)) {
+          seen.add(item.id);
+          matched.push(item);
+        }
+      }
+
+      if (matched.length >= targetMatches) {
+        break;
+      }
+    }
+
+    const merged =
+      customMatches.length > 0 && !options.cursorId
+        ? [...customMatches.filter((c) => !seen.has(c.id)), ...matched].sort(
+            (a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime()
+          )
+        : matched;
+
+    return {
+      items: merged,
+      nextCursor: exhausted ? null : scanCursor || null,
+    };
+  }
+
   async getDetail(articleId: string): Promise<ArticleDetail> {
     const key = String(articleId);
     if (key.startsWith('rss:')) {

@@ -215,6 +215,7 @@ export function createApiRouter(deps: RouteDeps): Router {
         typeof req.query.keyword === 'string' && req.query.keyword
           ? req.query.keyword.split(',').filter(Boolean)
           : undefined;
+      const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
 
       let mediaIds = explicitMedia;
       let keywords = explicitKeyword;
@@ -232,7 +233,25 @@ export function createApiRouter(deps: RouteDeps): Router {
       }
 
       try {
-        const items = await client.getFeed({ limit, cursorId, mediaIds, keywords });
+        if (search && mediaIds && mediaIds.length > 0) {
+          const result = await client.searchFeedInMedia({
+            mediaIds,
+            search,
+            cursorId,
+            targetMatches: Math.min(Math.max(limit, 15), 25),
+            maxScanPages: 8,
+          });
+          res.json({
+            ok: true,
+            items: result.items,
+            nextCursor: result.nextCursor,
+            groupName: resolvedGroupName,
+            offlineFallback: false,
+          });
+          return;
+        }
+        const effectiveKeywords = search ? [search] : keywords;
+        const items = await client.getFeed({ limit, cursorId, mediaIds, keywords: effectiveKeywords });
         const nextCursor = items.length > 0 ? items[items.length - 1].id : null;
         res.json({ ok: true, items, nextCursor, groupName: resolvedGroupName, offlineFallback: false });
       } catch (err) {

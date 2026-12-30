@@ -93,6 +93,7 @@ interface FeedListProps {
   loading: boolean;
   loadingMore: boolean;
   hasMore: boolean;
+  autoPrefetchPaused?: boolean;
   offlineFallback: boolean;
   selectedArticleId: string | null;
   readIds: Set<string>;
@@ -104,7 +105,7 @@ interface FeedListProps {
   onScrollTopChange?: (scrollTop: number) => void;
   onOpenDrawer: () => void;
   onRefresh: () => void;
-  onLoadMore: () => void;
+  onLoadMore: (manual?: boolean) => void;
   onSelectArticle: (item: FeedItem) => void;
   onOpenCacheModal: (group: NewsGroup) => void;
   onCancelJob: (jobId: string) => void;
@@ -122,6 +123,7 @@ export const FeedList: React.FC<FeedListProps> = ({
   loading,
   loadingMore,
   hasMore,
+  autoPrefetchPaused = false,
   offlineFallback,
   selectedArticleId,
   readIds,
@@ -176,11 +178,10 @@ export const FeedList: React.FC<FeedListProps> = ({
     }
   }, [activeSearchKeyword]);
 
-  const listScopeKey = activeSearchKeyword
-    ? `kw:${activeSearchKeyword}`
-    : adHocSource
-      ? `src:${adHocSource.id}`
-      : `grp:${group?.id || ''}`;
+  const baseScopeKey = adHocSource ? `src:${adHocSource.id}` : `grp:${group?.id || ''}`;
+  const listScopeKey = activeSearchKeyword ? `${baseScopeKey}|kw:${activeSearchKeyword}` : baseScopeKey;
+  const scopedSearchName = adHocSource?.name || (group && group.mediaIds.length > 0 ? group.name : '');
+  const isScopedMediaSearch = Boolean(activeSearchKeyword && scopedSearchName);
 
   const normalizedFilter = filterText.trim().toLowerCase();
   const normalizedKeyword = activeSearchKeyword.trim().toLowerCase();
@@ -253,25 +254,29 @@ export const FeedList: React.FC<FeedListProps> = ({
 
   const prefetchStateRef = useRef({
     hasMore,
+    autoPrefetchPaused,
     loading,
     loadingMore,
     isLocalFilterOnly,
     activeSearchKeyword,
+    isScopedMediaSearch,
     itemCount: filteredItems.length,
   });
   prefetchStateRef.current = {
     hasMore,
+    autoPrefetchPaused,
     loading,
     loadingMore,
     isLocalFilterOnly,
     activeSearchKeyword,
+    isScopedMediaSearch,
     itemCount: filteredItems.length,
   };
 
   // Proactive lookahead prefetch so continuous scrolling never hits a loading wall
   const maybePrefetchMore = useCallback(() => {
     const st = prefetchStateRef.current;
-    if (!st.hasMore || st.loading || st.loadingMore || st.isLocalFilterOnly || st.itemCount === 0) {
+    if (!st.hasMore || st.autoPrefetchPaused || st.loading || st.loadingMore || st.isLocalFilterOnly || st.itemCount === 0) {
       return;
     }
     const el = listScrollRef.current;
@@ -282,37 +287,38 @@ export const FeedList: React.FC<FeedListProps> = ({
     const approxVisibleEnd = Math.ceil((scrollTop + viewportH) / 92);
     const remainingItems = st.itemCount - approxVisibleEnd;
 
-    // Keyword search takes ~12s upstream, so keep a deeper background runway (auto-prefetches batch 2 right after batch 1)
-    const runwayPx = st.activeSearchKeyword
+    // Global keyword search takes ~13s upstream (deeper 5-screen runway); scoped media search & normal feeds are fast (~0.5-2s)
+    const isSlowGlobalSearch = Boolean(st.activeSearchKeyword && !st.isScopedMediaSearch);
+    const runwayPx = isSlowGlobalSearch
       ? Math.max(viewportH * 5, 4200)
       : Math.max(viewportH * 3, 2400);
-    const runwayItems = st.activeSearchKeyword ? 55 : 30;
+    const runwayItems = isSlowGlobalSearch ? 55 : st.isScopedMediaSearch ? 25 : 30;
 
     if (distanceToBottom <= runwayPx || remainingItems <= runwayItems) {
-      onLoadMoreRef.current();
+      onLoadMoreRef.current(false);
     }
   }, []);
 
   // Re-evaluate runway after items load, virtual range shifts, or scope updates
   useEffect(() => {
-    if (!hasMore || loading || loadingMore || isLocalFilterOnly || filteredItems.length === 0) return;
+    if (!hasMore || autoPrefetchPaused || loading || loadingMore || isLocalFilterOnly || filteredItems.length === 0) return;
     const raf = requestAnimationFrame(() => {
       maybePrefetchMore();
     });
     return () => cancelAnimationFrame(raf);
-  }, [endIndex, filteredItems.length, hasMore, loading, loadingMore, isLocalFilterOnly, activeSearchKeyword, listScopeKey, maybePrefetchMore]);
+  }, [endIndex, filteredItems.length, hasMore, autoPrefetchPaused, loading, loadingMore, isLocalFilterOnly, activeSearchKeyword, isScopedMediaSearch, listScopeKey, maybePrefetchMore]);
 
   // IntersectionObserver fallback with wide lookahead margin
   useEffect(() => {
     const sentinel = sentinelRef.current;
     const root = listScrollRef.current;
     if (!sentinel || !root) return;
-    if (!hasMore || loading || loadingMore || isLocalFilterOnly || items.length === 0) return;
+    if (!hasMore || autoPrefetchPaused || loading || loadingMore || isLocalFilterOnly || items.length === 0) return;
 
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) {
-          onLoadMoreRef.current();
+          onLoadMoreRef.current(false);
         }
       },
       {
@@ -323,10 +329,12 @@ export const FeedList: React.FC<FeedListProps> = ({
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [hasMore, loading, loadingMore, isLocalFilterOnly, items.length, listScopeKey]);
+  }, [hasMore, autoPrefetchPaused, loading, loadingMore, isLocalFilterOnly, items.length, listScopeKey]);
 
   const headerTitle = activeSearchKeyword
-    ? `全站搜索：${activeSearchKeyword}`
+    ? scopedSearchName
+      ? `${scopedSearchName} · 搜：${activeSearchKeyword}`
+      : `全站搜索：${activeSearchKeyword}`
     : adHocSource
       ? adHocSource.name
       : group?.name || '全部';
@@ -609,11 +617,38 @@ export const FeedList: React.FC<FeedListProps> = ({
         {loading && items.length === 0 ? (
           <div className="reader-empty" style={{ minHeight: 240 }}>
             <Loader2 size={24} className="spin" />
-            <span>{activeSearchKeyword ? `正在搜索「${activeSearchKeyword}」…` : '正在加载分组新闻…'}</span>
+            <span>
+              {activeSearchKeyword
+                ? scopedSearchName
+                  ? `正在「${scopedSearchName}」内搜索「${activeSearchKeyword}」…`
+                  : `正在搜索「${activeSearchKeyword}」…`
+                : '正在加载分组新闻…'}
+            </span>
           </div>
         ) : filteredItems.length === 0 ? (
           <div className="reader-empty" style={{ minHeight: 240 }}>
-            <span>暂无匹配新闻，下拉或点击右上角刷新获取最新资讯</span>
+            {isScopedMediaSearch && hasMore && !isLocalFilterOnly ? (
+              <>
+                <span>「{scopedSearchName}」近期文章中暂无「{activeSearchKeyword}」</span>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={loadingMore}
+                  onClick={() => onLoadMore(true)}
+                >
+                  {loadingMore ? (
+                    <>
+                      <Loader2 size={14} className="spin" />
+                      <span>正在搜索更早历史…</span>
+                    </>
+                  ) : (
+                    <span>继续向更早历史搜索</span>
+                  )}
+                </button>
+              </>
+            ) : (
+              <span>暂无匹配新闻，下拉或点击右上角刷新获取最新资讯</span>
+            )}
           </div>
         ) : (
           <>
@@ -655,9 +690,9 @@ export const FeedList: React.FC<FeedListProps> = ({
                     type="button"
                     className="btn btn-ghost btn-sm"
                     style={{ color: 'var(--text-muted)' }}
-                    onClick={onLoadMore}
+                    onClick={() => onLoadMore(true)}
                   >
-                    继续滑动自动加载更多
+                    {autoPrefetchPaused ? '继续向更早历史搜索' : '继续滑动自动加载更多'}
                   </button>
                 ) : (
                   <span>— 已经到底了 —</span>

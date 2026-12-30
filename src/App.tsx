@@ -157,6 +157,7 @@ export default function App() {
   const [feedCursor, setFeedCursor] = useState<string | null>(() => initialSnap?.feedCursor || null);
   const [feedLoading, setFeedLoading] = useState(false);
   const [feedLoadingMore, setFeedLoadingMore] = useState(false);
+  const [autoPrefetchPaused, setAutoPrefetchPaused] = useState(false);
   const [offlineFallback, setOfflineFallback] = useState(false);
   const scrollTopRef = useRef<number>(initialSnap?.scrollTop || 0);
 
@@ -197,7 +198,10 @@ export default function App() {
   const [toasts, setToasts] = useState<Array<{ id: number; text: string }>>([]);
   const toastIdRef = useRef(1);
   const prevRunningJobsRef = useRef<Set<string>>(new Set());
+  const feedItemsRef = useRef<FeedItem[]>(feedItems);
+  feedItemsRef.current = feedItems;
   const feedCursorRef = useRef<string | null>(initialSnap?.feedCursor || null);
+  const consecutiveEmptyAppendRef = useRef(0);
   const loadMoreBackoffUntilRef = useRef(0);
   const feedLoadingMoreRef = useRef(false);
   const feedReqGenRef = useRef(0);
@@ -205,11 +209,12 @@ export default function App() {
   const cancellingFavRef = useRef(false);
   const exitSelectionRef = useRef<(() => boolean) | null>(null);
 
+  const initialBaseScope = initialSnap?.adHocSource
+    ? `src:${initialSnap.adHocSource.id}`
+    : `grp:${initialSnap?.selectedGroupId || 'official:1'}`;
   const initialScopeKey = initialSnap?.activeSearchKeyword
-    ? `kw:${initialSnap.activeSearchKeyword}`
-    : initialSnap?.adHocSource
-      ? `src:${initialSnap.adHocSource.id}`
-      : `grp:${initialSnap?.selectedGroupId || 'official:1'}`;
+    ? `${initialBaseScope}|kw:${initialSnap.activeSearchKeyword}`
+    : initialBaseScope;
   const lastFetchedScopeRef = useRef<string>(
     initialSnap && initialSnap.feedItems.length > 0 ? initialScopeKey : ''
   );
@@ -524,54 +529,87 @@ export default function App() {
     return res.items;
   }, []);
 
-  // Load feed for current scope (50 items/batch to match upstream max cap & minimize round-trips)
+  // Load feed for current scope:
+  // - In a media group or single media, keyword search strictly scans that media stream (fast, no 15s global scan)
+  // - In "全部" or pure-keyword groups (no fixed mediaIds), keyword search runs global search
   const loadFeed = useCallback(
-    async (append = false) => {
+    async (append = false, opts?: { manual?: boolean }) => {
       const activeCursor = feedCursorRef.current;
       if (append) {
         if (!activeCursor || feedLoadingMoreRef.current) return;
-        if (Date.now() < loadMoreBackoffUntilRef.current) return;
+        if (!opts?.manual) {
+          if (Date.now() < loadMoreBackoffUntilRef.current) return;
+          if (consecutiveEmptyAppendRef.current >= 2) return;
+        } else {
+          consecutiveEmptyAppendRef.current = 0;
+          setAutoPrefetchPaused(false);
+        }
         feedLoadingMoreRef.current = true;
         setFeedLoadingMore(true);
       } else {
         feedReqGenRef.current++;
         loadMoreBackoffUntilRef.current = 0;
+        consecutiveEmptyAppendRef.current = 0;
+        setAutoPrefetchPaused(false);
         feedLoadingMoreRef.current = false;
         setFeedLoadingMore(false);
         setFeedLoading(true);
       }
       const reqGen = feedReqGenRef.current;
+      const activeGroup = groups.find((g) => g.id === selectedGroupId) || null;
+      const hasMediaScope = Boolean(adHocSource || (activeGroup && activeGroup.mediaIds.length > 0));
+      const isScopedSearch = Boolean(activeSearchKeyword && hasMediaScope);
+
       try {
+        const cursorParam = append ? activeCursor || undefined : undefined;
         const params = activeSearchKeyword
-          ? { keyword: activeSearchKeyword, limit: FEED_PAGE_LIMIT, cursor: append ? activeCursor || undefined : undefined }
+          ? adHocSource
+            ? { media: adHocSource.id, search: activeSearchKeyword, limit: 20, cursor: cursorParam }
+            : hasMediaScope
+              ? { groupId: selectedGroupId, search: activeSearchKeyword, limit: 20, cursor: cursorParam }
+              : { keyword: activeSearchKeyword, limit: FEED_PAGE_LIMIT, cursor: cursorParam }
           : adHocSource
-            ? { media: adHocSource.id, limit: FEED_PAGE_LIMIT, cursor: append ? activeCursor || undefined : undefined }
-            : { groupId: selectedGroupId, limit: FEED_PAGE_LIMIT, cursor: append ? activeCursor || undefined : undefined };
+            ? { media: adHocSource.id, limit: FEED_PAGE_LIMIT, cursor: cursorParam }
+            : { groupId: selectedGroupId, limit: FEED_PAGE_LIMIT, cursor: cursorParam };
 
         const res = await api.getFeed(params);
         if (reqGen !== feedReqGenRef.current) return;
 
         loadMoreBackoffUntilRef.current = 0;
         setOfflineFallback(Boolean(res.offlineFallback));
-        const reachedEnd =
-          res.items.length === 0 ||
-          !res.nextCursor ||
-          (append && res.nextCursor === activeCursor);
+        const reachedEnd = isScopedSearch
+          ? !res.nextCursor || (append && res.nextCursor === activeCursor)
+          : res.items.length === 0 || !res.nextCursor || (append && res.nextCursor === activeCursor);
         const nextCur = reachedEnd ? null : res.nextCursor;
         feedCursorRef.current = nextCur;
         setFeedCursor(nextCur);
 
-        setFeedItems((prev) => {
-          if (!append) return res.items;
-          const seen = new Set(prev.map((x) => x.id));
-          const added = res.items.filter((x) => !seen.has(x.id));
-          if (added.length === 0) {
+        if (!append) {
+          consecutiveEmptyAppendRef.current = 0;
+          setAutoPrefetchPaused(false);
+          setFeedItems(res.items);
+        } else {
+          const existingIds = new Set(feedItemsRef.current.map((x) => x.id));
+          const added = res.items.filter((x) => !existingIds.has(x.id));
+          if (added.length > 0) {
+            consecutiveEmptyAppendRef.current = 0;
+            setAutoPrefetchPaused(false);
+            setFeedItems((prev) => {
+              const seen = new Set(prev.map((x) => x.id));
+              const fresh = res.items.filter((x) => !seen.has(x.id));
+              return fresh.length > 0 ? [...prev, ...fresh] : prev;
+            });
+          } else if (isScopedSearch && !reachedEnd) {
+            // Empty scan window in older history: advance frontier cursor, cap auto-chaining at 2 windows
+            consecutiveEmptyAppendRef.current += 1;
+            if (consecutiveEmptyAppendRef.current >= 2) {
+              setAutoPrefetchPaused(true);
+            }
+          } else {
             feedCursorRef.current = null;
             setFeedCursor(null);
-            return prev;
           }
-          return [...prev, ...added];
-        });
+        }
       } catch (err) {
         if (reqGen === feedReqGenRef.current) {
           if (append) {
@@ -587,7 +625,7 @@ export default function App() {
         }
       }
     },
-    [activeSearchKeyword, adHocSource, selectedGroupId, showToast]
+    [activeSearchKeyword, adHocSource, groups, selectedGroupId, showToast]
   );
 
   // Initial bootstrap: load local state & metadata WITHOUT auto-refreshing restored feed!
@@ -648,11 +686,8 @@ export default function App() {
   }, [drawerOpen, activeTab, groups.length, sources.length, ensureMetadataLoaded]);
 
   // Only fetch feed when scope actually changes (or on first brand-new install with 0 cached items)
-  const currentScopeKey = activeSearchKeyword
-    ? `kw:${activeSearchKeyword}`
-    : adHocSource
-      ? `src:${adHocSource.id}`
-      : `grp:${selectedGroupId}`;
+  const baseScopeKey = adHocSource ? `src:${adHocSource.id}` : `grp:${selectedGroupId}`;
+  const currentScopeKey = activeSearchKeyword ? `${baseScopeKey}|kw:${activeSearchKeyword}` : baseScopeKey;
 
   useEffect(() => {
     if (groups.length === 0 && !adHocSource && !activeSearchKeyword) return;
@@ -663,6 +698,8 @@ export default function App() {
     lastFetchedScopeRef.current = currentScopeKey;
     scrollTopRef.current = 0;
     feedCursorRef.current = null;
+    consecutiveEmptyAppendRef.current = 0;
+    setAutoPrefetchPaused(false);
     setFeedCursor(null);
     setFeedItems([]);
     void loadFeed(false);
@@ -1169,6 +1206,7 @@ export default function App() {
             loading={feedLoading}
             loadingMore={feedLoadingMore}
             hasMore={Boolean(feedCursor) && !offlineFallback}
+            autoPrefetchPaused={autoPrefetchPaused}
             offlineFallback={offlineFallback}
             selectedArticleId={selectedArticleId}
             readIds={readIds}
@@ -1187,7 +1225,7 @@ export default function App() {
                 void ensureMetadataLoaded({ force: true, silent: true });
               }
             }}
-            onLoadMore={() => void loadFeed(true)}
+            onLoadMore={(manual) => void loadFeed(true, { manual })}
             onSelectArticle={(it) => void openArticle(it)}
             onOpenCacheModal={(g) => setCacheModalGroup(g)}
             onCancelJob={(jid) => void handleCancelJob(jid)}

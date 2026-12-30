@@ -602,6 +602,161 @@ impl YinRssClient {
         Ok(upstream_items)
     }
 
+    /// Fast scoped keyword search strictly within the given media_ids.
+    /// Scans the media-only stream in 50-item pages and filters locally, avoiding upstream
+    /// media+keyword SQL OR semantics and slow full-table scans.
+    pub async fn search_feed_in_media(
+        &self,
+        media_ids: &[String],
+        search: &str,
+        cursor_id: Option<&str>,
+        target_matches: usize,
+        max_scan_pages: usize,
+    ) -> Result<(Vec<FeedItem>, Option<String>), String> {
+        let terms: Vec<String> = search
+            .trim()
+            .to_lowercase()
+            .split(|c: char| c.is_whitespace() || c == ',' || c == '，')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let matches_terms = |title: &str, source: &str| -> bool {
+            if terms.is_empty() {
+                return true;
+            }
+            let hay = format!("{} {}", title, source).to_lowercase();
+            terms.iter().all(|t| hay.contains(t))
+        };
+
+        let target = target_matches.clamp(1, 50);
+        let max_pages = max_scan_pages.clamp(1, 12);
+        let cleaned_media: Vec<String> = media_ids
+            .iter()
+            .filter(|m| !is_blocked_source(m, ""))
+            .cloned()
+            .collect();
+        let custom_ids: Vec<String> = cleaned_media
+            .iter()
+            .filter(|m| m.starts_with("rss:"))
+            .cloned()
+            .collect();
+        let upstream_ids: Vec<String> = cleaned_media
+            .iter()
+            .filter(|m| !m.starts_with("rss:"))
+            .cloned()
+            .collect();
+
+        let mut custom_matches: Vec<FeedItem> = Vec::new();
+        if !custom_ids.is_empty() && (cursor_id.is_none() || upstream_ids.is_empty()) {
+            let force = cursor_id.is_none() && upstream_ids.is_empty();
+            for cid in &custom_ids {
+                if let Some(src) = self.db.get_custom_rss_source(cid) {
+                    self.refresh_custom_rss_source(&src, force).await;
+                }
+            }
+            let rows = self.db.list_custom_rss_items(&custom_ids, 150);
+            custom_matches = rows
+                .into_iter()
+                .filter(|r| matches_terms(&r.title, &r.source_name))
+                .map(|r| FeedItem {
+                    id: r.id,
+                    title: r.title,
+                    source_id: r.source_id,
+                    source: r.source_name,
+                    img: r.img,
+                    date: r.published_at,
+                    url: r.link,
+                })
+                .collect();
+        }
+
+        if upstream_ids.is_empty() {
+            let start = if let Some(cid) = cursor_id {
+                custom_matches
+                    .iter()
+                    .position(|x| x.id == cid)
+                    .map(|p| p + 1)
+                    .unwrap_or(custom_matches.len())
+            } else {
+                0
+            };
+            let page: Vec<FeedItem> = custom_matches.iter().skip(start).take(target).cloned().collect();
+            let next_cur = if start + target < custom_matches.len() {
+                page.last().map(|x| x.id.clone())
+            } else {
+                None
+            };
+            return Ok((page, next_cur));
+        }
+
+        let media_param = upstream_ids.join(",");
+        let mut scan_cursor: Option<String> = cursor_id
+            .filter(|c| !c.is_empty() && !c.starts_with("rss:"))
+            .map(str::to_string);
+        let mut exhausted = false;
+        let mut matched: Vec<FeedItem> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for _ in 0..max_pages {
+            let mut params: Vec<(&str, String)> = vec![
+                ("limit", "50".to_string()),
+                ("media", media_param.clone()),
+            ];
+            if let Some(ref c) = scan_cursor {
+                params.push(("id", c.clone()));
+            }
+            let val = self.request_json("/feed", &params).await?;
+            let list = val.as_array().cloned().unwrap_or_default();
+            if list.is_empty() {
+                exhausted = true;
+                break;
+            }
+            let last_raw_id = list
+                .last()
+                .map(|it| val_str(it.get("id")))
+                .unwrap_or_default();
+            if last_raw_id.is_empty() || scan_cursor.as_deref() == Some(last_raw_id.as_str()) {
+                exhausted = true;
+                break;
+            }
+            scan_cursor = Some(last_raw_id);
+
+            for it in list {
+                let item = FeedItem {
+                    id: val_str(it.get("id")),
+                    title: val_str(it.get("title")),
+                    source_id: val_str(it.get("sourceId")),
+                    source: val_str(it.get("source")),
+                    img: val_str(it.get("img")),
+                    date: val_str(it.get("date")),
+                    url: val_str(it.get("url")),
+                };
+                if item.id.is_empty() || seen.contains(&item.id) || is_blocked_source(&item.source_id, &item.source) {
+                    continue;
+                }
+                if matches_terms(&item.title, &item.source) {
+                    seen.insert(item.id.clone());
+                    matched.push(item);
+                }
+            }
+
+            if matched.len() >= target {
+                break;
+            }
+        }
+
+        if !custom_matches.is_empty() && cursor_id.is_none() {
+            for c in custom_matches {
+                if !seen.contains(&c.id) {
+                    matched.push(c);
+                }
+            }
+            matched.sort_by(|a, b| b.date.cmp(&a.date));
+        }
+
+        Ok((matched, if exhausted { None } else { scan_cursor }))
+    }
+
     pub async fn get_detail(&self, article_id: &str) -> Result<ArticleDetail, String> {
         if article_id.starts_with("rss:") {
             if let Some(hit) = self.db.get_custom_rss_item(article_id) {
