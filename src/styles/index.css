@@ -145,6 +145,8 @@ html.theme-switching *::after {
 
 html, body, #root {
   height: 100%;
+  width: 100%;
+  max-width: 100%;
   margin: 0;
   padding: 0;
   overflow: hidden;
@@ -154,6 +156,7 @@ html, body, #root {
   font-family: var(--font-sans);
   font-size: var(--text-base);
   line-height: 1.5;
+  -webkit-text-size-adjust: 100%;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
@@ -348,6 +351,19 @@ a {
 
 .sidebar-collapsible-list {
   background: transparent;
+}
+
+.sidebar-empty-retry {
+  display: block;
+  width: 100%;
+  padding: 8px 16px 8px 26px;
+  text-align: left;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.sidebar-empty-retry:active {
+  color: var(--text-primary);
 }
 
 .sidebar-nested-row.group-row:not(.group-row-split),
@@ -635,6 +651,8 @@ a {
   display: flex;
   flex-direction: column;
   height: 100%;
+  min-width: 0;
+  max-width: 100%;
   background: var(--bg-surface);
   border-right: 1px solid var(--border-subtle);
   overflow: hidden;
@@ -754,6 +772,7 @@ a {
 .list-scroll {
   flex: 1;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 0 0 24px;
   overscroll-behavior: none;
   -webkit-overflow-scrolling: touch;
@@ -920,8 +939,24 @@ a {
   display: flex;
   flex-direction: column;
   height: 100%;
+  min-width: 0;
+  max-width: 100%;
   background: var(--bg-surface);
   overflow: hidden;
+}
+
+.reader-pane.swipe-back-dragging,
+.custom-groups-page.swipe-back-dragging {
+  transition: none !important;
+  will-change: transform;
+  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.16);
+}
+
+.reader-pane.swipe-back-animating,
+.custom-groups-page.swipe-back-animating {
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.16);
 }
 
 .reader-toolbar {
@@ -945,7 +980,9 @@ a {
 .reader-scroll {
   flex: 1;
   overflow-y: auto;
+  overflow-x: hidden;
   overscroll-behavior: none;
+  -webkit-overflow-scrolling: touch;
   padding: 24px 24px 72px;
 }
 
@@ -1481,8 +1518,20 @@ a {
     display: none;
   }
   .app-shell {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     padding-bottom: calc(var(--mobile-nav-h) + max(var(--sab), 6px));
+  }
+  /* Prevent iOS Safari / WKWebView auto-zoom on inputs smaller than 16px */
+  input,
+  textarea,
+  select,
+  .search-box input,
+  .group-name-field input,
+  .group-kw-input-row input,
+  .text-input,
+  .select-input,
+  .textarea-input {
+    font-size: 16px;
   }
   .app-shell.reader-open,
   .app-shell.subpage-open {
@@ -1835,12 +1884,25 @@ button.settings-row:active {
 }
 
 .group-editor-container {
+  width: 100%;
   max-width: 720px;
   margin: 0 auto;
   padding: 18px 16px calc(48px + var(--sab));
   display: flex;
   flex-direction: column;
   gap: 24px;
+}
+
+.group-editor-empty-sources {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
 }
 
 .group-editor-section {

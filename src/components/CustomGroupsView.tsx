@@ -13,6 +13,9 @@ import { ConfirmModal } from './ConfirmModal';
 interface CustomGroupsViewProps {
   editing: NewsGroup | null;
   sources: MediaSource[];
+  sourcesLoading?: boolean;
+  sourcesError?: string | null;
+  onRetrySources?: () => void;
   onBack: () => void;
   onSaveGroup: (payload: {
     id?: string;
@@ -31,6 +34,9 @@ const MAX_KEYWORDS = 100;
 export const CustomGroupsView: React.FC<CustomGroupsViewProps> = ({
   editing,
   sources,
+  sourcesLoading = false,
+  sourcesError = null,
+  onRetrySources,
   onBack,
   onSaveGroup,
   onDeleteCustomGroup,
@@ -188,7 +194,7 @@ export const CustomGroupsView: React.FC<CustomGroupsViewProps> = ({
                   if (error) setError('');
                 }}
                 placeholder="输入分组名称（如：AI资讯、财经）"
-                autoFocus={!isEditingExisting}
+                autoFocus={!isEditingExisting && typeof window !== 'undefined' && window.innerWidth >= 1100}
               />
               <span className="group-name-counter">
                 {name.length}/{MAX_NAME_LEN}
@@ -282,23 +288,45 @@ export const CustomGroupsView: React.FC<CustomGroupsViewProps> = ({
               </div>
             </div>
 
-            <div className="media-chip-cloud">
-              {sources.map((src) => {
-                const picked = selectedMedia.has(src.id);
-                return (
+            {sources.length === 0 ? (
+              <div className="group-editor-empty-sources">
+                <span>
+                  {sourcesLoading
+                    ? '正在加载媒体列表…'
+                    : sourcesError
+                      ? `媒体加载失败：${sourcesError}`
+                      : '暂未加载到媒体列表'}
+                </span>
+                {onRetrySources && (
                   <button
-                    key={src.id}
                     type="button"
-                    className={`media-chip ${picked ? 'selected' : ''}`}
-                    onClick={() => toggleMedia(src.id)}
-                    aria-pressed={picked}
+                    className="btn btn-secondary btn-sm"
+                    onClick={onRetrySources}
+                    disabled={sourcesLoading}
                   >
-                    <MediaLogo source={src} size={20} />
-                    <span>{src.name}</span>
+                    {sourcesLoading ? '加载中…' : '重新加载'}
                   </button>
-                );
-              })}
-            </div>
+                )}
+              </div>
+            ) : (
+              <div className="media-chip-cloud">
+                {sources.map((src) => {
+                  const picked = selectedMedia.has(src.id);
+                  return (
+                    <button
+                      key={src.id}
+                      type="button"
+                      className={`media-chip ${picked ? 'selected' : ''}`}
+                      onClick={() => toggleMedia(src.id)}
+                      aria-pressed={picked}
+                    >
+                      <MediaLogo source={src} size={20} />
+                      <span>{src.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {error && <div className="group-editor-error">{error}</div>}

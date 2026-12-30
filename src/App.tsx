@@ -22,6 +22,7 @@ import { ArticleReader } from './components/ArticleReader';
 import { FavoritesView } from './components/FavoritesView';
 import { CustomGroupsView } from './components/CustomGroupsView';
 import { useEdgeSafeDrawerSwipe } from './hooks/useEdgeSafeDrawerSwipe';
+import { useMobileSwipeBack } from './hooks/useMobileSwipeBack';
 import { SettingsView } from './components/SettingsView';
 import {
   AddRssSourceModal,
@@ -120,6 +121,9 @@ export default function App() {
   // Core Data (hydrated from last session immediately)
   const [groups, setGroups] = useState<NewsGroup[]>(() => initialSnap?.groups || []);
   const [sources, setSources] = useState<MediaSource[]>(() => initialSnap?.sources || []);
+  const [metadataLoading, setMetadataLoading] = useState(false);
+  const [metadataError, setMetadataError] = useState<string | null>(null);
+  const metadataInFlightRef = useRef<Promise<void> | null>(null);
   const [selectedGroupId, setSelectedGroupId] = useState<string>(() => initialSnap?.selectedGroupId || 'official:1');
   const [adHocSource, setAdHocSource] = useState<MediaSource | null>(() => initialSnap?.adHocSource || null);
   const [activeSearchKeyword, setActiveSearchKeyword] = useState<string>(() => initialSnap?.activeSearchKeyword || '');
@@ -233,7 +237,15 @@ export default function App() {
     let capHandle: { remove: () => Promise<void> } | null = null;
     if (isNativeApp()) {
       void CapApp.addListener('appStateChange', ({ isActive }) => {
-        if (!isActive) flush();
+        if (!isActive) {
+          flush();
+        } else if (
+          latestSnapRef.current.groups.length === 0 ||
+          latestSnapRef.current.sources?.length === 0
+        ) {
+          // Recover automatically after iOS first-launch wireless data permission prompt
+          window.dispatchEvent(new Event('rss:recover-metadata'));
+        }
       }).then((h) => {
         capHandle = h;
       });
@@ -391,6 +403,71 @@ export default function App() {
     return res.items;
   }, []);
 
+  const ensureMetadataLoaded = useCallback(
+    async (opts?: { force?: boolean; silent?: boolean }) => {
+      if (metadataInFlightRef.current) {
+        return metadataInFlightRef.current;
+      }
+      const force = Boolean(opts?.force);
+      const silent = Boolean(opts?.silent);
+      const needGroups = force || latestSnapRef.current.groups.length === 0;
+      const needSources = force || (latestSnapRef.current.sources?.length ?? 0) === 0;
+      if (!needGroups && !needSources) return;
+
+      const task = (async () => {
+        setMetadataLoading(true);
+        setMetadataError(null);
+        const errs: string[] = [];
+
+        const [grpOutcome, srcOutcome] = await Promise.allSettled([
+          needGroups ? api.getGroups(force) : Promise.resolve(null),
+          needSources ? api.getSources(force) : Promise.resolve(null),
+        ]);
+
+        if (grpOutcome.status === 'fulfilled' && grpOutcome.value) {
+          const items = grpOutcome.value.items;
+          if (items.length > 0) {
+            setGroups(items);
+            if (!initialSnap) {
+              setSelectedGroupId((prev) => prev || items[0].id);
+            }
+          }
+        } else if (grpOutcome.status === 'rejected') {
+          errs.push(grpOutcome.reason instanceof Error ? grpOutcome.reason.message : String(grpOutcome.reason));
+        }
+
+        if (srcOutcome.status === 'fulfilled' && srcOutcome.value) {
+          const items = srcOutcome.value.items;
+          if (items.length > 0) {
+            setSources(items);
+          } else if (needSources) {
+            errs.push('未获取到媒体列表');
+          }
+        } else if (srcOutcome.status === 'rejected') {
+          errs.push(srcOutcome.reason instanceof Error ? srcOutcome.reason.message : String(srcOutcome.reason));
+        }
+
+        if (errs.length > 0) {
+          const msg = errs[0];
+          setMetadataError(msg);
+          if (!silent) {
+            showToast(`加载媒体/分组失败：${msg}`);
+          }
+        } else {
+          setMetadataError(null);
+        }
+      })().finally(() => {
+        setMetadataLoading(false);
+        metadataInFlightRef.current = null;
+      });
+
+      metadataInFlightRef.current = task;
+      return task;
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [showToast]
+  );
+
   const refreshFavorites = useCallback(
     async (folderId?: string) => {
       const targetFolder = folderId ?? selectedFavFolderId;
@@ -487,15 +564,11 @@ export default function App() {
         setOfflineCacheIds(new Set(offRes.offlineArticleIds));
         setJobs(jobRes.items);
 
-        // Fetch groups & sources metadata cleanly (falls back to cached metadata offline)
-        const [grpRes, srcRes] = await Promise.all([api.getGroups(), api.getSources()]);
-        setGroups(grpRes.items);
-        setSources(srcRes.items);
-
-        // Only auto-pick default group if we had no saved session
-        if (!initialSnap && grpRes.items.length > 0) {
-          setSelectedGroupId(grpRes.items[0].id);
-        }
+        // Fetch groups & sources independently so one failure never wipes out the other
+        await ensureMetadataLoaded({
+          force: false,
+          silent: Boolean(initialSnap && initialSnap.feedItems.length > 0),
+        });
       } catch (err) {
         // If we already restored the last session snapshot, stay silent and keep showing it
         if (!initialSnap || initialSnap.feedItems.length === 0) {
@@ -505,6 +578,30 @@ export default function App() {
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Auto-recover missing groups/sources on network online, foreground return, drawer open, or group editor open
+  useEffect(() => {
+    const recover = () => {
+      if (
+        latestSnapRef.current.groups.length === 0 ||
+        (latestSnapRef.current.sources?.length ?? 0) === 0
+      ) {
+        void ensureMetadataLoaded({ force: true, silent: true });
+      }
+    };
+    window.addEventListener('online', recover);
+    window.addEventListener('rss:recover-metadata', recover);
+    return () => {
+      window.removeEventListener('online', recover);
+      window.removeEventListener('rss:recover-metadata', recover);
+    };
+  }, [ensureMetadataLoaded]);
+
+  useEffect(() => {
+    if ((drawerOpen || activeTab === 'custom-groups') && (groups.length === 0 || sources.length === 0)) {
+      void ensureMetadataLoaded({ force: false, silent: true });
+    }
+  }, [drawerOpen, activeTab, groups.length, sources.length, ensureMetadataLoaded]);
 
   // Only fetch feed when scope actually changes (or on first brand-new install with 0 cached items)
   const currentScopeKey = activeSearchKeyword
@@ -921,6 +1018,22 @@ export default function App() {
     onClose: () => setDrawerOpen(false),
   });
 
+  // Native iOS-style left-edge interactive swipe-back for article reader and group editor
+  const noBlockingModal =
+    !favoriteModalOpen && !cacheModalGroup && !addRssModalOpen && !deleteRssTarget;
+
+  useMobileSwipeBack({
+    enabled: mobileReaderOpen && !isWideMiddle && !drawerOpen && noBlockingModal,
+    paneSelector: '.reader-pane',
+    onBack: () => setMobileReaderOpen(false),
+  });
+
+  useMobileSwipeBack({
+    enabled: activeTab === 'custom-groups' && !drawerOpen && noBlockingModal,
+    paneSelector: '.custom-groups-page',
+    onBack: closeGroupEditor,
+  });
+
   // Single tap on active "新闻" button -> smooth scroll to top; double tap (<= 320ms) -> scroll to top & refresh
   const handleNewsTabClick = useCallback(() => {
     if (activeTab !== 'feed' || mobileReaderOpen) {
@@ -986,6 +1099,9 @@ export default function App() {
             setMobileReaderOpen(false);
           }}
           favoriteCount={totalFavoriteCount}
+          metadataLoading={metadataLoading}
+          metadataError={metadataError}
+          onRetryMetadata={() => void ensureMetadataLoaded({ force: true, silent: false })}
         />
 
         {activeTab === 'feed' && (
@@ -1009,7 +1125,12 @@ export default function App() {
               scrollTopRef.current = top;
             }}
             onOpenDrawer={handleOpenSidebar}
-            onRefresh={() => void loadFeed(false)}
+            onRefresh={() => {
+              void loadFeed(false);
+              if (groups.length === 0 || sources.length === 0) {
+                void ensureMetadataLoaded({ force: true, silent: true });
+              }
+            }}
             onLoadMore={() => void loadFeed(true)}
             onSelectArticle={(it) => void openArticle(it)}
             onOpenCacheModal={(g) => setCacheModalGroup(g)}
@@ -1065,6 +1186,9 @@ export default function App() {
           <CustomGroupsView
             editing={groupEditor.editing}
             sources={sources}
+            sourcesLoading={metadataLoading}
+            sourcesError={metadataError}
+            onRetrySources={() => void ensureMetadataLoaded({ force: true, silent: false })}
             onBack={closeGroupEditor}
             onSaveGroup={handleSaveGroup}
             onDeleteCustomGroup={handleDeleteCustomGroup}

@@ -38,6 +38,9 @@ interface SidebarProps {
   onEditGroup: (group: NewsGroup) => void;
   onOpenSettings: () => void;
   favoriteCount: number;
+  metadataLoading?: boolean;
+  metadataError?: string | null;
+  onRetryMetadata?: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -59,6 +62,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onEditGroup,
   onOpenSettings,
   favoriteCount,
+  metadataLoading = false,
+  metadataError = null,
+  onRetryMetadata,
 }) => {
   const [defaultGroupsExpanded, setDefaultGroupsExpanded] = useState<boolean>(() => {
     try {
@@ -279,6 +285,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
             {defaultGroupsExpanded && (
               <div className="sidebar-collapsible-list" data-list="default-groups">
+                {officialGroups.length === 0 && (
+                  <button
+                    type="button"
+                    className="sidebar-empty-retry"
+                    onClick={() => onRetryMetadata?.()}
+                    disabled={metadataLoading}
+                  >
+                    {metadataLoading ? '正在加载分组…' : metadataError ? '加载失败，点击重试' : '暂无分组，点击刷新'}
+                  </button>
+                )}
                 {officialGroups.map((g) => {
                   const isActive =
                     activeTab === 'feed' && !adHocSourceId && selectedGroupId === g.id;
@@ -345,6 +361,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </button>
             {mediaExpanded && (
               <div className="sidebar-collapsible-list" data-list="media">
+                {sources.length === 0 && (
+                  <button
+                    type="button"
+                    className="sidebar-empty-retry"
+                    onClick={() => onRetryMetadata?.()}
+                    disabled={metadataLoading}
+                  >
+                    {metadataLoading ? '正在加载媒体…' : metadataError ? '加载失败，点击重试' : '暂无媒体，点击刷新'}
+                  </button>
+                )}
                 {sources.map((src) => {
                   const isActive = activeTab === 'feed' && adHocSourceId === src.id;
                   const isCustom = Boolean(src.custom || src.id.startsWith('rss:'));

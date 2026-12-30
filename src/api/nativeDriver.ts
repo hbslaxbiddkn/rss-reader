@@ -112,7 +112,8 @@ async function httpGetJson<T>(endpoint: string, params?: Record<string, string |
   }
 
   let lastErr: unknown;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const retryDelays = [400, 1000];
+  for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
     try {
       const res = await CapacitorHttp.get({
         url: `${API_BASE}${endpoint}`,
@@ -128,15 +129,32 @@ async function httpGetJson<T>(endpoint: string, params?: Record<string, string |
       if (res.status < 200 || res.status >= 300) {
         throw new Error(`上游接口返回 HTTP ${res.status}`);
       }
-      const parsed = typeof res.data === 'string' ? JSON.parse(res.data) : res.data;
-      const errno = parsed?.errno ?? parsed?.code ?? 0;
-      if (errno !== 0) {
-        throw new Error(parsed?.error || parsed?.message || parsed?.msg || `上游返回错误码 ${errno}`);
+      let parsed: unknown = res.data;
+      if (typeof parsed === 'string') {
+        const trimmed = parsed.trim();
+        if (!trimmed) throw new Error('上游返回空响应');
+        parsed = JSON.parse(trimmed);
       }
-      return parsed.data as T;
+      if (Array.isArray(parsed)) {
+        return parsed as T;
+      }
+      if (!parsed || typeof parsed !== 'object') {
+        throw new Error('上游返回数据格式异常');
+      }
+      const obj = parsed as Record<string, unknown>;
+      const errno = Number(obj.errno ?? obj.code ?? 0);
+      if (errno !== 0) {
+        throw new Error(String(obj.error || obj.message || obj.msg || `上游返回错误码 ${errno}`));
+      }
+      if (obj.data === undefined) {
+        throw new Error('上游响应缺少 data 字段');
+      }
+      return obj.data as T;
     } catch (err) {
       lastErr = err;
-      if (attempt === 0) await new Promise((r) => setTimeout(r, 350));
+      if (attempt < retryDelays.length) {
+        await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+      }
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
@@ -672,12 +690,19 @@ export const nativeDriver = {
   async getSources(refresh = false): Promise<{ ok: true; items: MediaSource[]; stale: boolean }> {
     const customItems = (await nativeStorage.listCustomRssSources()).map(customSourceToMedia);
     const now = Date.now();
-    if (!refresh && memSources.data && memSources.exp > now) {
+    if (!refresh && memSources.data && memSources.data.length > 0 && memSources.exp > now) {
       return { ok: true, items: [...customItems, ...memSources.data], stale: false };
     }
     try {
-      const raw = await httpGetJson<Array<Record<string, unknown>>>('/source');
-      const items: MediaSource[] = (Array.isArray(raw) ? raw : [])
+      const raw = await httpGetJson<Array<Record<string, unknown>> | Record<string, unknown>>('/source');
+      const rawList = Array.isArray(raw)
+        ? raw
+        : Array.isArray((raw as Record<string, unknown>)?.list)
+          ? ((raw as Record<string, unknown>).list as Array<Record<string, unknown>>)
+          : Array.isArray((raw as Record<string, unknown>)?.items)
+            ? ((raw as Record<string, unknown>).items as Array<Record<string, unknown>>)
+            : [];
+      const items: MediaSource[] = rawList
         .map((s) => ({
           id: String(s.id ?? ''),
           name: String(s.name ?? ''),
@@ -688,13 +713,21 @@ export const nativeDriver = {
           status: Number(s.status ?? 1),
         }))
         .filter((s) => s.id && s.name && s.status !== 0 && !isBlockedSource(s.id, s.name));
-      memSources.data = items;
-      memSources.exp = now + 15 * 60 * 1000;
-      await nativeStorage.setUpstreamCache('sources', items);
+      if (items.length > 0) {
+        memSources.data = items;
+        memSources.exp = now + 15 * 60 * 1000;
+        await nativeStorage.setUpstreamCache('sources', items);
+      } else {
+        const cached = await nativeStorage.getUpstreamCache<MediaSource[]>('sources');
+        if (cached && cached.length > 0) {
+          const filtered = cached.filter((s) => !isBlockedSource(s.id, s.name));
+          return { ok: true, items: [...customItems, ...filtered], stale: true };
+        }
+      }
       return { ok: true, items: [...customItems, ...items], stale: false };
     } catch (err) {
       const cached = await nativeStorage.getUpstreamCache<MediaSource[]>('sources');
-      if (cached) {
+      if (cached && cached.length > 0) {
         const filtered = cached.filter((s) => !isBlockedSource(s.id, s.name));
         return { ok: true, items: [...customItems, ...filtered], stale: true };
       }
@@ -728,7 +761,7 @@ export const nativeDriver = {
 
   async getCollections(refresh = false): Promise<{ items: OfficialCollection[]; stale: boolean }> {
     const now = Date.now();
-    if (!refresh && memCollections.data && memCollections.exp > now) {
+    if (!refresh && memCollections.data && memCollections.data.length > 0 && memCollections.exp > now) {
       return { items: memCollections.data, stale: false };
     }
     try {
@@ -742,13 +775,15 @@ export const nativeDriver = {
           status: Number(c.status ?? 1),
         }))
         .filter((c) => c.id && c.name && c.status !== 0);
-      memCollections.data = items;
-      memCollections.exp = now + 15 * 60 * 1000;
-      await nativeStorage.setUpstreamCache('collections', items);
+      if (items.length > 0) {
+        memCollections.data = items;
+        memCollections.exp = now + 15 * 60 * 1000;
+        await nativeStorage.setUpstreamCache('collections', items);
+      }
       return { items, stale: false };
     } catch (err) {
       const cached = await nativeStorage.getUpstreamCache<OfficialCollection[]>('collections');
-      if (cached) return { items: cached, stale: true };
+      if (cached && cached.length > 0) return { items: cached, stale: true };
       throw err;
     }
   },

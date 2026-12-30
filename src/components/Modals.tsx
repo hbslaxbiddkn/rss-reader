@@ -156,7 +156,7 @@ export const FavoriteModal: React.FC<FavoriteModalProps> = ({
                   value={customName}
                   onChange={(e) => setCustomName(e.target.value)}
                   placeholder="输入新收藏分组名称"
-                  autoFocus
+                  autoFocus={typeof window !== 'undefined' && window.innerWidth >= 1100}
                 />
               )}
             </div>
@@ -333,7 +333,7 @@ export const AddRssSourceModal: React.FC<AddRssSourceModalProps> = ({ onClose, o
                 value={url}
                 onChange={(e) => setUrl(e.target.value)}
                 placeholder="https://example.com/feed.xml"
-                autoFocus
+                autoFocus={typeof window !== 'undefined' && window.innerWidth >= 1100}
                 disabled={submitting}
               />
             </div>

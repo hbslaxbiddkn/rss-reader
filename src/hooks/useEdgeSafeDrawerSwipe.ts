@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { getNativePlatform } from '../api/client';
 
 interface UseEdgeSafeDrawerSwipeOptions {
   /** Only active on top-level views (disabled inside article reader, sub-editors, and modals) */
@@ -127,7 +128,8 @@ export function useEdgeSafeDrawerSwipe({
 
       // Case 2: Drawer is closed -> check guards before arming left-to-right open gesture
       if (!isEnabled) return;
-      if (t.clientX < SYSTEM_EDGE_GUARD_PX) return;
+      const edgeGuard = getNativePlatform() === 'ios' ? 0 : SYSTEM_EDGE_GUARD_PX;
+      if (t.clientX < edgeGuard) return;
       if (t.clientX > window.innerWidth * MAX_START_X_RATIO) return;
       if (target && target.closest(EXCLUDED_TARGET_SELECTOR)) return;
 

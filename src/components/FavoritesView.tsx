@@ -217,11 +217,11 @@ export const FavoritesView: React.FC<FavoritesViewProps> = ({
           >
             <input
               className="text-input"
-              style={{ padding: '6px 10px', fontSize: 13 }}
+              style={{ padding: '6px 10px' }}
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
               placeholder="输入新收藏分组名称（如：AI深度、待精读）"
-              autoFocus
+              autoFocus={typeof window !== 'undefined' && window.innerWidth >= 1100}
             />
             <button type="submit" className="btn btn-primary btn-sm">
               创建

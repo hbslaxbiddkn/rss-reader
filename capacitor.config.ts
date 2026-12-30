@@ -4,6 +4,7 @@ const config: CapacitorConfig = {
   appId: 'com.rssreader.app',
   appName: 'RSS阅读器',
   webDir: 'dist',
+  zoomEnabled: false,
   plugins: {
     CapacitorHttp: {
       enabled: true,
@@ -20,6 +21,8 @@ const config: CapacitorConfig = {
     scheme: 'App',
     contentInset: 'never',
     allowsLinkPreview: false,
+    zoomEnabled: false,
+    preferredContentMode: 'mobile',
   },
 };
 
