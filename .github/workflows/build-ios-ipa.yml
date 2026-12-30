@@ -37,8 +37,8 @@ concurrency:
 
 jobs:
   build-ios-unsigned-ipa:
-    name: Build Unsigned iOS IPA (Apple Silicon macOS)
-    runs-on: macos-latest
+    name: Build Unsigned iOS IPA (macOS)
+    runs-on: macos-15-intel
     timeout-minutes: 30
 
     steps:
