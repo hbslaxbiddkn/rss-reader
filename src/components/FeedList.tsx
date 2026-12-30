@@ -89,7 +89,6 @@ FeedCardRow.displayName = 'FeedCardRow';
 interface FeedListProps {
   group: NewsGroup | null;
   adHocSource: MediaSource | null;
-  onClearAdHocSource: () => void;
   items: FeedItem[];
   loading: boolean;
   loadingMore: boolean;
@@ -119,7 +118,6 @@ const PULL_THRESHOLD = 52;
 export const FeedList: React.FC<FeedListProps> = ({
   group,
   adHocSource,
-  onClearAdHocSource,
   items,
   loading,
   loadingMore,
@@ -427,40 +425,6 @@ export const FeedList: React.FC<FeedListProps> = ({
           </div>
         </div>
 
-        {(adHocSource || activeSearchKeyword) && (
-          <div className="group-tags-bar">
-            {adHocSource && (
-              <span className="inline-filter-chip">
-                单媒体：{adHocSource.name}
-                <button
-                  type="button"
-                  onClick={onClearAdHocSource}
-                  style={{ display: 'inline-flex', marginLeft: 2 }}
-                  aria-label="返回分组"
-                >
-                  <X size={13} />
-                </button>
-              </span>
-            )}
-            {activeSearchKeyword && (
-              <span className="inline-filter-chip">
-                搜索：{activeSearchKeyword}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setFilterText('');
-                    onClearSearchKeyword();
-                  }}
-                  style={{ display: 'inline-flex', marginLeft: 2 }}
-                  aria-label="清除搜索"
-                >
-                  <X size={13} />
-                </button>
-              </span>
-            )}
-          </div>
-        )}
-
         <div className={`search-collapsible ${searchHidden ? 'collapsed' : ''}`}>
           <form
             className="search-box"
@@ -479,10 +443,16 @@ export const FeedList: React.FC<FeedListProps> = ({
               value={filterText}
               onFocus={onSearchFocus}
               onBlur={onSearchBlur}
-              onChange={(e) => setFilterText(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setFilterText(next);
+                if (!next && activeSearchKeyword) {
+                  onClearSearchKeyword();
+                }
+              }}
               placeholder="过滤当前列表，或按回车全站搜关键词…"
             />
-            {filterText && (
+            {(filterText || activeSearchKeyword) && (
               <button
                 type="button"
                 className="mini-icon-btn"

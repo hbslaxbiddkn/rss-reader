@@ -1143,7 +1143,6 @@ export default function App() {
           <FeedList
             group={selectedGroup}
             adHocSource={adHocSource}
-            onClearAdHocSource={() => setAdHocSource(null)}
             items={feedItems}
             loading={feedLoading}
             loadingMore={feedLoadingMore}

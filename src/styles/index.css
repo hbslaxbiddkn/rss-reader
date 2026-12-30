@@ -526,8 +526,13 @@ a {
   justify-content: center;
   width: 28px;
   height: 28px;
+  padding: 0;
   border-radius: var(--radius-xs);
   color: var(--text-muted);
+}
+
+.mini-icon-btn svg {
+  flex-shrink: 0;
 }
 
 .mini-icon-btn:hover {
@@ -766,30 +771,14 @@ input[type='search']::-webkit-search-results-decoration {
 
 .search-box .mini-icon-btn {
   flex-shrink: 0;
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
+  padding: 0;
   color: var(--text-muted);
 }
 
 .search-box input::placeholder {
   color: var(--text-muted);
-}
-
-.group-tags-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  font-size: var(--text-xs);
-  color: var(--text-muted);
-}
-
-.inline-filter-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--text-secondary);
-  font-size: var(--text-xs);
 }
 
 .list-scroll {
