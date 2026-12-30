@@ -143,7 +143,7 @@ impl YinRssClient {
             .to_string();
         Self {
             base_url,
-            http: build_http_client(18),
+            http: build_http_client(30),
             db,
             sources_cache: Mutex::new(None),
             collections_cache: Mutex::new(None),

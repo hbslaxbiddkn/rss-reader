@@ -32,6 +32,7 @@ import {
 import { ConfirmModal } from './components/ConfirmModal';
 
 const FONT_CYCLE: FontScale[] = ['sm', 'md', 'lg', 'xl'];
+const FEED_PAGE_LIMIT = 50;
 const SESSION_KEY = 'rss_last_session_v1';
 const THEME_KEY = 'rss_theme';
 const FONT_KEY = 'rss_font';
@@ -82,9 +83,15 @@ function loadSessionSnapshot(): SessionSnapshot | null {
 
 function saveSessionSnapshot(snap: SessionSnapshot): void {
   try {
+    const trimmedItems = snap.feedItems.slice(0, 150);
+    const trimmedCursor =
+      trimmedItems.length > 0 && trimmedItems.length < snap.feedItems.length
+        ? trimmedItems[trimmedItems.length - 1].id
+        : snap.feedCursor;
     const trimmed: SessionSnapshot = {
       ...snap,
-      feedItems: snap.feedItems.slice(0, 150),
+      feedItems: trimmedItems,
+      feedCursor: trimmedCursor,
       savedAt: new Date().toISOString(),
     };
     localStorage.setItem(SESSION_KEY, JSON.stringify(trimmed));
@@ -190,6 +197,8 @@ export default function App() {
   const [toasts, setToasts] = useState<Array<{ id: number; text: string }>>([]);
   const toastIdRef = useRef(1);
   const prevRunningJobsRef = useRef<Set<string>>(new Set());
+  const feedCursorRef = useRef<string | null>(initialSnap?.feedCursor || null);
+  const loadMoreBackoffUntilRef = useRef(0);
   const feedLoadingMoreRef = useRef(false);
   const feedReqGenRef = useRef(0);
   const articleReqGenRef = useRef(0);
@@ -515,15 +524,18 @@ export default function App() {
     return res.items;
   }, []);
 
-  // Load feed for current scope
+  // Load feed for current scope (50 items/batch to match upstream max cap & minimize round-trips)
   const loadFeed = useCallback(
     async (append = false) => {
+      const activeCursor = feedCursorRef.current;
       if (append) {
-        if (!feedCursor || feedLoadingMoreRef.current) return;
+        if (!activeCursor || feedLoadingMoreRef.current) return;
+        if (Date.now() < loadMoreBackoffUntilRef.current) return;
         feedLoadingMoreRef.current = true;
         setFeedLoadingMore(true);
       } else {
         feedReqGenRef.current++;
+        loadMoreBackoffUntilRef.current = 0;
         feedLoadingMoreRef.current = false;
         setFeedLoadingMore(false);
         setFeedLoading(true);
@@ -531,26 +543,30 @@ export default function App() {
       const reqGen = feedReqGenRef.current;
       try {
         const params = activeSearchKeyword
-          ? { keyword: activeSearchKeyword, limit: 25, cursor: append ? feedCursor || undefined : undefined }
+          ? { keyword: activeSearchKeyword, limit: FEED_PAGE_LIMIT, cursor: append ? activeCursor || undefined : undefined }
           : adHocSource
-            ? { media: adHocSource.id, limit: 25, cursor: append ? feedCursor || undefined : undefined }
-            : { groupId: selectedGroupId, limit: 25, cursor: append ? feedCursor || undefined : undefined };
+            ? { media: adHocSource.id, limit: FEED_PAGE_LIMIT, cursor: append ? activeCursor || undefined : undefined }
+            : { groupId: selectedGroupId, limit: FEED_PAGE_LIMIT, cursor: append ? activeCursor || undefined : undefined };
 
         const res = await api.getFeed(params);
         if (reqGen !== feedReqGenRef.current) return;
 
+        loadMoreBackoffUntilRef.current = 0;
         setOfflineFallback(Boolean(res.offlineFallback));
         const reachedEnd =
           res.items.length === 0 ||
           !res.nextCursor ||
-          (append && res.nextCursor === feedCursor);
-        setFeedCursor(reachedEnd ? null : res.nextCursor);
+          (append && res.nextCursor === activeCursor);
+        const nextCur = reachedEnd ? null : res.nextCursor;
+        feedCursorRef.current = nextCur;
+        setFeedCursor(nextCur);
 
         setFeedItems((prev) => {
           if (!append) return res.items;
           const seen = new Set(prev.map((x) => x.id));
           const added = res.items.filter((x) => !seen.has(x.id));
           if (added.length === 0) {
+            feedCursorRef.current = null;
             setFeedCursor(null);
             return prev;
           }
@@ -558,6 +574,9 @@ export default function App() {
         });
       } catch (err) {
         if (reqGen === feedReqGenRef.current) {
+          if (append) {
+            loadMoreBackoffUntilRef.current = Date.now() + 4000;
+          }
           showToast(`拉取新闻失败：${err instanceof Error ? err.message : String(err)}`);
         }
       } finally {
@@ -568,7 +587,7 @@ export default function App() {
         }
       }
     },
-    [activeSearchKeyword, adHocSource, selectedGroupId, feedCursor, showToast]
+    [activeSearchKeyword, adHocSource, selectedGroupId, showToast]
   );
 
   // Initial bootstrap: load local state & metadata WITHOUT auto-refreshing restored feed!
@@ -643,6 +662,9 @@ export default function App() {
     }
     lastFetchedScopeRef.current = currentScopeKey;
     scrollTopRef.current = 0;
+    feedCursorRef.current = null;
+    setFeedCursor(null);
+    setFeedItems([]);
     void loadFeed(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentScopeKey, groups.length > 0]);

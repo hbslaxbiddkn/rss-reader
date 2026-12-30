@@ -123,7 +123,7 @@ async function httpGetJson<T>(endpoint: string, params?: Record<string, string |
           'User-Agent': APP_UA,
         },
         connectTimeout: 15000,
-        readTimeout: 15000,
+        readTimeout: 30000,
       });
 
       if (res.status < 200 || res.status >= 300) {

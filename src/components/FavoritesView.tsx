@@ -319,7 +319,7 @@ export const FavoritesView: React.FC<FavoritesViewProps> = ({
               onFocus={onSearchFocus}
               onBlur={onSearchBlur}
               onChange={(e) => setSearchText(e.target.value)}
-              placeholder="搜索收藏标题、媒体或备注…"
+              placeholder="搜索"
             />
             {searchText && (
               <button

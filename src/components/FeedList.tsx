@@ -141,11 +141,12 @@ export const FeedList: React.FC<FeedListProps> = ({
   activeSearchKeyword,
   onClearSearchKeyword,
 }) => {
-  const [filterText, setFilterText] = useState('');
+  const [filterText, setFilterText] = useState(activeSearchKeyword);
   const [pullPx, setPullPx] = useState(0);
 
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const prevActiveSearchRef = useRef(activeSearchKeyword);
   const onLoadMoreRef = useRef(onLoadMore);
   onLoadMoreRef.current = onLoadMore;
   const onSelectArticleRef = useRef(onSelectArticle);
@@ -161,16 +162,30 @@ export const FeedList: React.FC<FeedListProps> = ({
   });
   const pullPxRef = useRef(0);
   const pullRafRef = useRef<number | null>(null);
+  const prefetchRafRef = useRef<number | null>(null);
   const scrollSaveTimerRef = useRef<number | null>(null);
   const pendingScrollTopRef = useRef(0);
   const prevScopeRef = useRef<string | null>(null);
   const restoredScrollRef = useRef(false);
+
+  // Sync input when global search keyword changes externally (e.g., cleared via sidebar)
+  useEffect(() => {
+    if (prevActiveSearchRef.current !== activeSearchKeyword) {
+      prevActiveSearchRef.current = activeSearchKeyword;
+      setFilterText(activeSearchKeyword);
+    }
+  }, [activeSearchKeyword]);
 
   const listScopeKey = activeSearchKeyword
     ? `kw:${activeSearchKeyword}`
     : adHocSource
       ? `src:${adHocSource.id}`
       : `grp:${group?.id || ''}`;
+
+  const normalizedFilter = filterText.trim().toLowerCase();
+  const normalizedKeyword = activeSearchKeyword.trim().toLowerCase();
+  // Only apply local client-side filtering when typing a term not yet committed as global search
+  const isLocalFilterOnly = Boolean(normalizedFilter) && normalizedFilter !== normalizedKeyword;
 
   const {
     searchHidden,
@@ -186,6 +201,7 @@ export const FeedList: React.FC<FeedListProps> = ({
   useEffect(() => {
     return () => {
       if (pullRafRef.current !== null) cancelAnimationFrame(pullRafRef.current);
+      if (prefetchRafRef.current !== null) cancelAnimationFrame(prefetchRafRef.current);
       if (scrollSaveTimerRef.current !== null) window.clearTimeout(scrollSaveTimerRef.current);
     };
   }, []);
@@ -211,12 +227,11 @@ export const FeedList: React.FC<FeedListProps> = ({
   }, [listScopeKey, initialScrollTop, items.length]);
 
   const filteredItems = useMemo(() => {
-    const q = filterText.trim().toLowerCase();
-    if (!q) return items;
+    if (!isLocalFilterOnly) return items;
     return items.filter(
-      (it) => it.title.toLowerCase().includes(q) || it.source.toLowerCase().includes(q)
+      (it) => it.title.toLowerCase().includes(normalizedFilter) || it.source.toLowerCase().includes(normalizedFilter)
     );
-  }, [items, filterText]);
+  }, [items, isLocalFilterOnly, normalizedFilter]);
 
   const filteredItemKeys = useMemo(() => filteredItems.map((it) => it.id), [filteredItems]);
 
@@ -231,24 +246,68 @@ export const FeedList: React.FC<FeedListProps> = ({
     itemKeys: filteredItemKeys,
     containerRef: listScrollRef,
     estimatedItemHeight: 92,
-    overscan: 10,
+    overscan: 12,
     threshold: 36,
-    resetKey: `${listScopeKey}|${filterText.trim()}`,
+    resetKey: `${listScopeKey}|${isLocalFilterOnly ? normalizedFilter : ''}`,
   });
 
-  // Trigger infinite scroll early when virtual window nears the end, plus IntersectionObserver fallback
-  useEffect(() => {
-    if (!hasMore || loading || loadingMore || filterText.trim() || filteredItems.length === 0) return;
-    if (endIndex >= filteredItems.length - 6) {
+  const prefetchStateRef = useRef({
+    hasMore,
+    loading,
+    loadingMore,
+    isLocalFilterOnly,
+    activeSearchKeyword,
+    itemCount: filteredItems.length,
+  });
+  prefetchStateRef.current = {
+    hasMore,
+    loading,
+    loadingMore,
+    isLocalFilterOnly,
+    activeSearchKeyword,
+    itemCount: filteredItems.length,
+  };
+
+  // Proactive lookahead prefetch so continuous scrolling never hits a loading wall
+  const maybePrefetchMore = useCallback(() => {
+    const st = prefetchStateRef.current;
+    if (!st.hasMore || st.loading || st.loadingMore || st.isLocalFilterOnly || st.itemCount === 0) {
+      return;
+    }
+    const el = listScrollRef.current;
+    const viewportH = el ? el.clientHeight || 800 : 800;
+    const scrollTop = el ? el.scrollTop : 0;
+    const scrollHeight = el ? el.scrollHeight : 0;
+    const distanceToBottom = scrollHeight > 0 ? scrollHeight - (scrollTop + viewportH) : 0;
+    const approxVisibleEnd = Math.ceil((scrollTop + viewportH) / 92);
+    const remainingItems = st.itemCount - approxVisibleEnd;
+
+    // Keyword search takes ~12s upstream, so keep a deeper background runway (auto-prefetches batch 2 right after batch 1)
+    const runwayPx = st.activeSearchKeyword
+      ? Math.max(viewportH * 5, 4200)
+      : Math.max(viewportH * 3, 2400);
+    const runwayItems = st.activeSearchKeyword ? 55 : 30;
+
+    if (distanceToBottom <= runwayPx || remainingItems <= runwayItems) {
       onLoadMoreRef.current();
     }
-  }, [endIndex, filteredItems.length, hasMore, loading, loadingMore, filterText]);
+  }, []);
 
+  // Re-evaluate runway after items load, virtual range shifts, or scope updates
+  useEffect(() => {
+    if (!hasMore || loading || loadingMore || isLocalFilterOnly || filteredItems.length === 0) return;
+    const raf = requestAnimationFrame(() => {
+      maybePrefetchMore();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [endIndex, filteredItems.length, hasMore, loading, loadingMore, isLocalFilterOnly, activeSearchKeyword, listScopeKey, maybePrefetchMore]);
+
+  // IntersectionObserver fallback with wide lookahead margin
   useEffect(() => {
     const sentinel = sentinelRef.current;
     const root = listScrollRef.current;
     if (!sentinel || !root) return;
-    if (!hasMore || loading || loadingMore || filterText.trim() || items.length === 0) return;
+    if (!hasMore || loading || loadingMore || isLocalFilterOnly || items.length === 0) return;
 
     const observer = new IntersectionObserver(
       (entries) => {
@@ -258,13 +317,13 @@ export const FeedList: React.FC<FeedListProps> = ({
       },
       {
         root,
-        rootMargin: '0px 0px 360px 0px',
+        rootMargin: '0px 0px 2400px 0px',
         threshold: 0,
       }
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [hasMore, loading, loadingMore, filterText, items.length, listScopeKey]);
+  }, [hasMore, loading, loadingMore, isLocalFilterOnly, items.length, listScopeKey]);
 
   const headerTitle = activeSearchKeyword
     ? `全站搜索：${activeSearchKeyword}`
@@ -367,6 +426,12 @@ export const FeedList: React.FC<FeedListProps> = ({
     const top = el.scrollTop;
     notifyScroll(top);
     handleListScroll(top);
+    if (prefetchRafRef.current === null) {
+      prefetchRafRef.current = requestAnimationFrame(() => {
+        prefetchRafRef.current = null;
+        maybePrefetchMore();
+      });
+    }
     if (!onScrollTopChange) return;
     pendingScrollTopRef.current = top;
     if (scrollSaveTimerRef.current === null) {
@@ -450,7 +515,7 @@ export const FeedList: React.FC<FeedListProps> = ({
                   onClearSearchKeyword();
                 }
               }}
-              placeholder="过滤当前列表，或按回车全站搜关键词…"
+              placeholder="搜索"
             />
             {(filterText || activeSearchKeyword) && (
               <button
@@ -544,7 +609,7 @@ export const FeedList: React.FC<FeedListProps> = ({
         {loading && items.length === 0 ? (
           <div className="reader-empty" style={{ minHeight: 240 }}>
             <Loader2 size={24} className="spin" />
-            <span>正在加载分组新闻…</span>
+            <span>{activeSearchKeyword ? `正在搜索「${activeSearchKeyword}」…` : '正在加载分组新闻…'}</span>
           </div>
         ) : filteredItems.length === 0 ? (
           <div className="reader-empty" style={{ minHeight: 240 }}>
@@ -566,7 +631,7 @@ export const FeedList: React.FC<FeedListProps> = ({
             ))}
             {bottomSpacerPx > 0 && <div style={{ height: bottomSpacerPx }} aria-hidden="true" />}
 
-            {!filterText.trim() && (
+            {!isLocalFilterOnly && (
               <div
                 ref={sentinelRef}
                 style={{
@@ -583,7 +648,7 @@ export const FeedList: React.FC<FeedListProps> = ({
                 {loadingMore ? (
                   <>
                     <Loader2 size={14} className="spin" />
-                    <span>正在自动加载更多…</span>
+                    <span>正在加载更多…</span>
                   </>
                 ) : hasMore ? (
                   <button
@@ -592,7 +657,7 @@ export const FeedList: React.FC<FeedListProps> = ({
                     style={{ color: 'var(--text-muted)' }}
                     onClick={onLoadMore}
                   >
-                    上拉自动加载更多
+                    继续滑动自动加载更多
                   </button>
                 ) : (
                   <span>— 已经到底了 —</span>
