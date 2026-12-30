@@ -1,0 +1,1205 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { SystemBars, SystemBarsStyle } from '@capacitor/core';
+import { App as CapApp } from '@capacitor/app';
+import { Bookmark, Newspaper, Settings } from 'lucide-react';
+import type {
+  ActiveTab,
+  ArticleDetail,
+  DownloadJob,
+  FavoriteArticle,
+  FavoriteFolder,
+  FeedItem,
+  FontScale,
+  MediaSource,
+  NewsGroup,
+  OfflineGroupSummary,
+  ThemeMode,
+} from './types';
+import { api, formatBytes, getNativePlatform, isNativeApp } from './api/client';
+import { Sidebar } from './components/Sidebar';
+import { FeedList } from './components/FeedList';
+import { ArticleReader } from './components/ArticleReader';
+import { FavoritesView } from './components/FavoritesView';
+import { CustomGroupsView } from './components/CustomGroupsView';
+import { useEdgeSafeDrawerSwipe } from './hooks/useEdgeSafeDrawerSwipe';
+import { SettingsView } from './components/SettingsView';
+import {
+  AddRssSourceModal,
+  DownloadModal,
+  FavoriteModal,
+} from './components/Modals';
+import { ConfirmModal } from './components/ConfirmModal';
+
+const FONT_CYCLE: FontScale[] = ['sm', 'md', 'lg', 'xl'];
+const SESSION_KEY = 'rss_last_session_v1';
+const THEME_KEY = 'rss_theme';
+const FONT_KEY = 'rss_font';
+const SIDEBAR_COLLAPSED_KEY = 'rss_sidebar_collapsed';
+
+interface SessionSnapshot {
+  groups: NewsGroup[];
+  sources?: MediaSource[];
+  selectedGroupId: string;
+  adHocSource: MediaSource | null;
+  activeSearchKeyword: string;
+  feedItems: FeedItem[];
+  feedCursor: string | null;
+  scrollTop: number;
+  savedAt: string;
+}
+
+function loadSessionSnapshot(): SessionSnapshot | null {
+  try {
+    const raw = localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SessionSnapshot>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const isBlockedHk01 = (id?: string, name?: string) =>
+      String(id || '').trim() === '114' || String(name || '').trim() === '香港01';
+    const rawAdHoc =
+      parsed.adHocSource && typeof parsed.adHocSource === 'object' ? parsed.adHocSource : null;
+    const cleanAdHoc = rawAdHoc && !isBlockedHk01(rawAdHoc.id, rawAdHoc.name) ? rawAdHoc : null;
+    return {
+      groups: Array.isArray(parsed.groups) ? parsed.groups : [],
+      sources: Array.isArray(parsed.sources)
+        ? parsed.sources.filter((s) => !isBlockedHk01(s.id, s.name))
+        : [],
+      selectedGroupId: typeof parsed.selectedGroupId === 'string' && parsed.selectedGroupId ? parsed.selectedGroupId : 'official:1',
+      adHocSource: cleanAdHoc,
+      activeSearchKeyword: typeof parsed.activeSearchKeyword === 'string' ? parsed.activeSearchKeyword : '',
+      feedItems: Array.isArray(parsed.feedItems)
+        ? parsed.feedItems.filter((it) => !isBlockedHk01(it.sourceId, it.source))
+        : [],
+      feedCursor: typeof parsed.feedCursor === 'string' ? parsed.feedCursor : null,
+      scrollTop: typeof parsed.scrollTop === 'number' ? parsed.scrollTop : 0,
+      savedAt: typeof parsed.savedAt === 'string' ? parsed.savedAt : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveSessionSnapshot(snap: SessionSnapshot): void {
+  try {
+    const trimmed: SessionSnapshot = {
+      ...snap,
+      feedItems: snap.feedItems.slice(0, 150),
+      savedAt: new Date().toISOString(),
+    };
+    localStorage.setItem(SESSION_KEY, JSON.stringify(trimmed));
+  } catch {
+    // ignore storage quota error
+  }
+}
+
+export default function App() {
+  // Synchronously restore last session BEFORE first frame renders (zero blank start!)
+  const initialSnapRef = useRef<SessionSnapshot | null | undefined>(undefined);
+  if (initialSnapRef.current === undefined) {
+    initialSnapRef.current = loadSessionSnapshot();
+  }
+  const initialSnap = initialSnapRef.current;
+
+  // Preferences
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    const saved = localStorage.getItem(THEME_KEY);
+    return saved === 'light' || saved === 'paper' || saved === 'dark' ? saved : 'light';
+  });
+  const [fontScale, setFontScale] = useState<FontScale>(
+    () => (localStorage.getItem(FONT_KEY) as FontScale) || 'md'
+  );
+
+  // Navigation & Responsive UI
+  const [activeTab, setActiveTab] = useState<ActiveTab>('feed');
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
+    () => localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === '1'
+  );
+  const [mobileReaderOpen, setMobileReaderOpen] = useState(false);
+
+  // Core Data (hydrated from last session immediately)
+  const [groups, setGroups] = useState<NewsGroup[]>(() => initialSnap?.groups || []);
+  const [sources, setSources] = useState<MediaSource[]>(() => initialSnap?.sources || []);
+  const [selectedGroupId, setSelectedGroupId] = useState<string>(() => initialSnap?.selectedGroupId || 'official:1');
+  const [adHocSource, setAdHocSource] = useState<MediaSource | null>(() => initialSnap?.adHocSource || null);
+  const [activeSearchKeyword, setActiveSearchKeyword] = useState<string>(() => initialSnap?.activeSearchKeyword || '');
+
+  // Feed State (hydrated from last session; NO auto-refresh on boot if snapshot exists!)
+  const [feedItems, setFeedItems] = useState<FeedItem[]>(() => initialSnap?.feedItems || []);
+  const [feedCursor, setFeedCursor] = useState<string | null>(() => initialSnap?.feedCursor || null);
+  const [feedLoading, setFeedLoading] = useState(false);
+  const [feedLoadingMore, setFeedLoadingMore] = useState(false);
+  const [offlineFallback, setOfflineFallback] = useState(false);
+  const scrollTopRef = useRef<number>(initialSnap?.scrollTop || 0);
+
+  // Article Reader State
+  const [selectedArticleId, setSelectedArticleId] = useState<string | null>(null);
+  const [articleDetail, setArticleDetail] = useState<ArticleDetail | null>(null);
+  const [articleLoading, setArticleLoading] = useState(false);
+  const [articleError, setArticleError] = useState<string | null>(null);
+
+  // Read History
+  const [readIds, setReadIds] = useState<Set<string>>(new Set());
+
+  // Favorites State (Tab 2: 收藏 — automatically downloads full text + images locally)
+  const [favoriteFolders, setFavoriteFolders] = useState<FavoriteFolder[]>([]);
+  const [favoriteMap, setFavoriteMap] = useState<Record<string, string[]>>({});
+  const [selectedFavFolderId, setSelectedFavFolderId] = useState<string>('all');
+  const [favoriteArticles, setFavoriteArticles] = useState<FavoriteArticle[]>([]);
+
+  // Offline Cache State (新闻页批量离线缓存 — managed in Settings)
+  const [offlineCacheGroups, setOfflineCacheGroups] = useState<OfflineGroupSummary[]>([]);
+  const [offlineCacheIds, setOfflineCacheIds] = useState<Set<string>>(new Set());
+  const [jobs, setJobs] = useState<DownloadJob[]>([]);
+
+  // Full-page Group Editor & Modals
+  const [groupEditor, setGroupEditor] = useState<{
+    editing: NewsGroup | null;
+    returnTab: ActiveTab;
+    returnDrawerOpen: boolean;
+  }>({ editing: null, returnTab: 'feed', returnDrawerOpen: false });
+  const [favoriteModalOpen, setFavoriteModalOpen] = useState(false);
+  const [cacheModalGroup, setCacheModalGroup] = useState<NewsGroup | null>(null);
+  const [addRssModalOpen, setAddRssModalOpen] = useState(false);
+  const [deleteRssTarget, setDeleteRssTarget] = useState<MediaSource | null>(null);
+  const [feedScrollTopTick, setFeedScrollTopTick] = useState(0);
+  const lastNewsTapAtRef = useRef(0);
+
+  // Toasts & concurrency guards
+  const [toasts, setToasts] = useState<Array<{ id: number; text: string }>>([]);
+  const toastIdRef = useRef(1);
+  const prevRunningJobsRef = useRef<Set<string>>(new Set());
+  const feedLoadingMoreRef = useRef(false);
+  const feedReqGenRef = useRef(0);
+  const articleReqGenRef = useRef(0);
+  const cancellingFavRef = useRef(false);
+  const exitSelectionRef = useRef<(() => boolean) | null>(null);
+
+  const initialScopeKey = initialSnap?.activeSearchKeyword
+    ? `kw:${initialSnap.activeSearchKeyword}`
+    : initialSnap?.adHocSource
+      ? `src:${initialSnap.adHocSource.id}`
+      : `grp:${initialSnap?.selectedGroupId || 'official:1'}`;
+  const lastFetchedScopeRef = useRef<string>(
+    initialSnap && initialSnap.feedItems.length > 0 ? initialScopeKey : ''
+  );
+
+  const showToast = useCallback((text: string) => {
+    const id = toastIdRef.current++;
+    setToasts((prev) => [...prev.slice(-2), { id, text }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3000);
+  }, []);
+
+  // Persist last session snapshot automatically whenever news list/group state changes
+  const latestSnapRef = useRef<SessionSnapshot>({
+    groups,
+    sources,
+    selectedGroupId,
+    adHocSource,
+    activeSearchKeyword,
+    feedItems,
+    feedCursor,
+    scrollTop: scrollTopRef.current,
+    savedAt: '',
+  });
+  latestSnapRef.current = {
+    groups,
+    sources,
+    selectedGroupId,
+    adHocSource,
+    activeSearchKeyword,
+    feedItems,
+    feedCursor,
+    scrollTop: scrollTopRef.current,
+    savedAt: '',
+  };
+
+  useEffect(() => {
+    if (groups.length > 0 || feedItems.length > 0) {
+      saveSessionSnapshot(latestSnapRef.current);
+    }
+  }, [groups, sources, selectedGroupId, adHocSource, activeSearchKeyword, feedItems, feedCursor]);
+
+  useEffect(() => {
+    const flush = () => {
+      if (latestSnapRef.current.groups.length > 0 || latestSnapRef.current.feedItems.length > 0) {
+        saveSessionSnapshot({ ...latestSnapRef.current, scrollTop: scrollTopRef.current });
+      }
+    };
+    window.addEventListener('visibilitychange', flush);
+    window.addEventListener('pagehide', flush);
+    let capHandle: { remove: () => Promise<void> } | null = null;
+    if (isNativeApp()) {
+      void CapApp.addListener('appStateChange', ({ isActive }) => {
+        if (!isActive) flush();
+      }).then((h) => {
+        capHandle = h;
+      });
+    }
+    return () => {
+      window.removeEventListener('visibilitychange', flush);
+      window.removeEventListener('pagehide', flush);
+      void capHandle?.remove();
+    };
+  }, []);
+
+  // Atomic single-frame theme application (zero staggered per-divider transition flicker)
+  useLayoutEffect(() => {
+    localStorage.setItem(THEME_KEY, theme);
+    const root = document.documentElement;
+    root.classList.add('theme-switching');
+    root.dataset.theme = theme;
+    root.style.colorScheme = theme === 'dark' ? 'dark' : 'light';
+
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute(
+        'content',
+        theme === 'dark' ? '#18191e' : theme === 'paper' ? '#f5efe0' : '#ffffff'
+      );
+    }
+
+    if (isNativeApp()) {
+      const lightBars = theme !== 'dark';
+      const applyNativeBars = () => {
+        try {
+          (window as unknown as { NativeSystemBars?: { setLightBars?: (light: boolean) => void } })
+            .NativeSystemBars?.setLightBars?.(lightBars);
+        } catch {
+          // ignore
+        }
+      };
+      applyNativeBars();
+      void SystemBars.setStyle({
+        style: theme === 'dark' ? SystemBarsStyle.Dark : SystemBarsStyle.Light,
+      })
+        .catch(() => undefined)
+        .finally(applyNativeBars);
+    }
+
+    // Flush styles synchronously so entire page repaints in one atomic frame
+    void root.offsetHeight;
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        root.classList.remove('theme-switching');
+      });
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+      root.classList.remove('theme-switching');
+    };
+  }, [theme]);
+
+  useEffect(() => {
+    localStorage.setItem(FONT_KEY, fontScale);
+  }, [fontScale]);
+
+  useEffect(() => {
+    localStorage.setItem(SIDEBAR_COLLAPSED_KEY, sidebarCollapsed ? '1' : '0');
+  }, [sidebarCollapsed]);
+
+  // Desktop keyboard shortcut: Ctrl+B / Cmd+B toggles sidebar collapse
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') {
+        const target = e.target as HTMLElement | null;
+        if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+          return;
+        }
+        if (window.matchMedia('(min-width: 1100px)').matches) {
+          e.preventDefault();
+          setSidebarCollapsed((v) => !v);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const handleOpenSidebar = useCallback(() => {
+    if (window.matchMedia('(min-width: 1100px)').matches) {
+      setSidebarCollapsed(false);
+    } else {
+      setDrawerOpen(true);
+    }
+  }, []);
+
+  const closeGroupEditor = useCallback(() => {
+    setActiveTab(groupEditor.returnTab === 'custom-groups' ? 'feed' : groupEditor.returnTab);
+    if (groupEditor.returnDrawerOpen) {
+      setDrawerOpen(true);
+    }
+  }, [groupEditor.returnTab, groupEditor.returnDrawerOpen]);
+
+  // Android hardware back button handling
+  useEffect(() => {
+    if (getNativePlatform() !== 'android') return;
+    let handle: { remove: () => Promise<void> } | null = null;
+    void CapApp.addListener('backButton', () => {
+      if (deleteRssTarget) {
+        setDeleteRssTarget(null);
+      } else if (addRssModalOpen) {
+        setAddRssModalOpen(false);
+      } else if (cacheModalGroup) {
+        setCacheModalGroup(null);
+      } else if (favoriteModalOpen) {
+        setFavoriteModalOpen(false);
+      } else if (drawerOpen) {
+        setDrawerOpen(false);
+      } else if (activeTab === 'custom-groups') {
+        closeGroupEditor();
+      } else if (mobileReaderOpen) {
+        setMobileReaderOpen(false);
+      } else if (exitSelectionRef.current && exitSelectionRef.current()) {
+        // Exited batch selection mode cleanly
+      } else if (activeTab !== 'feed') {
+        setActiveTab('feed');
+      } else {
+        void CapApp.minimizeApp();
+      }
+    }).then((h) => {
+      handle = h;
+    });
+    return () => {
+      void handle?.remove();
+    };
+  }, [
+    deleteRssTarget,
+    addRssModalOpen,
+    cacheModalGroup,
+    favoriteModalOpen,
+    closeGroupEditor,
+    drawerOpen,
+    mobileReaderOpen,
+    activeTab,
+  ]);
+
+  // Refresh metadata helpers
+  const refreshGroups = useCallback(async (force = false) => {
+    const res = await api.getGroups(force);
+    setGroups(res.items);
+    return res.items;
+  }, []);
+
+  const refreshSources = useCallback(async (force = false) => {
+    const res = await api.getSources(force);
+    setSources(res.items);
+    return res.items;
+  }, []);
+
+  const refreshFavorites = useCallback(
+    async (folderId?: string) => {
+      const targetFolder = folderId ?? selectedFavFolderId;
+      const [foldersRes, mapRes, articlesRes] = await Promise.all([
+        api.getFavoriteFolders(),
+        api.getFavoriteMembership(),
+        api.getFavoriteArticles(targetFolder),
+      ]);
+      setFavoriteFolders(foldersRes.items);
+      setFavoriteMap(mapRes.map);
+      setFavoriteArticles(articlesRes.items);
+    },
+    [selectedFavFolderId]
+  );
+
+  const refreshOfflineCache = useCallback(async () => {
+    const res = await api.getOfflineGroups();
+    setOfflineCacheGroups(res.items);
+    setOfflineCacheIds(new Set(res.offlineArticleIds));
+    return res.items;
+  }, []);
+
+  // Load feed for current scope
+  const loadFeed = useCallback(
+    async (append = false) => {
+      if (append) {
+        if (!feedCursor || feedLoadingMoreRef.current) return;
+        feedLoadingMoreRef.current = true;
+        setFeedLoadingMore(true);
+      } else {
+        feedReqGenRef.current++;
+        feedLoadingMoreRef.current = false;
+        setFeedLoadingMore(false);
+        setFeedLoading(true);
+      }
+      const reqGen = feedReqGenRef.current;
+      try {
+        const params = activeSearchKeyword
+          ? { keyword: activeSearchKeyword, limit: 25, cursor: append ? feedCursor || undefined : undefined }
+          : adHocSource
+            ? { media: adHocSource.id, limit: 25, cursor: append ? feedCursor || undefined : undefined }
+            : { groupId: selectedGroupId, limit: 25, cursor: append ? feedCursor || undefined : undefined };
+
+        const res = await api.getFeed(params);
+        if (reqGen !== feedReqGenRef.current) return;
+
+        setOfflineFallback(Boolean(res.offlineFallback));
+        const reachedEnd =
+          res.items.length === 0 ||
+          !res.nextCursor ||
+          (append && res.nextCursor === feedCursor);
+        setFeedCursor(reachedEnd ? null : res.nextCursor);
+
+        setFeedItems((prev) => {
+          if (!append) return res.items;
+          const seen = new Set(prev.map((x) => x.id));
+          const added = res.items.filter((x) => !seen.has(x.id));
+          if (added.length === 0) {
+            setFeedCursor(null);
+            return prev;
+          }
+          return [...prev, ...added];
+        });
+      } catch (err) {
+        if (reqGen === feedReqGenRef.current) {
+          showToast(`拉取新闻失败：${err instanceof Error ? err.message : String(err)}`);
+        }
+      } finally {
+        if (reqGen === feedReqGenRef.current) {
+          setFeedLoading(false);
+          feedLoadingMoreRef.current = false;
+          setFeedLoadingMore(false);
+        }
+      }
+    },
+    [activeSearchKeyword, adHocSource, selectedGroupId, feedCursor, showToast]
+  );
+
+  // Initial bootstrap: load local state & metadata WITHOUT auto-refreshing restored feed!
+  useEffect(() => {
+    void (async () => {
+      try {
+        const [readRes, favF, favM, offRes, jobRes] = await Promise.all([
+          api.getReadHistory(),
+          api.getFavoriteFolders(),
+          api.getFavoriteMembership(),
+          api.getOfflineGroups(),
+          api.getDownloadJobs(),
+        ]);
+        setReadIds(new Set(readRes.ids));
+        setFavoriteFolders(favF.items);
+        setFavoriteMap(favM.map);
+        setOfflineCacheGroups(offRes.items);
+        setOfflineCacheIds(new Set(offRes.offlineArticleIds));
+        setJobs(jobRes.items);
+
+        // Fetch groups & sources metadata cleanly (falls back to cached metadata offline)
+        const [grpRes, srcRes] = await Promise.all([api.getGroups(), api.getSources()]);
+        setGroups(grpRes.items);
+        setSources(srcRes.items);
+
+        // Only auto-pick default group if we had no saved session
+        if (!initialSnap && grpRes.items.length > 0) {
+          setSelectedGroupId(grpRes.items[0].id);
+        }
+      } catch (err) {
+        // If we already restored the last session snapshot, stay silent and keep showing it
+        if (!initialSnap || initialSnap.feedItems.length === 0) {
+          showToast(`初始化失败：${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Only fetch feed when scope actually changes (or on first brand-new install with 0 cached items)
+  const currentScopeKey = activeSearchKeyword
+    ? `kw:${activeSearchKeyword}`
+    : adHocSource
+      ? `src:${adHocSource.id}`
+      : `grp:${selectedGroupId}`;
+
+  useEffect(() => {
+    if (groups.length === 0 && !adHocSource && !activeSearchKeyword) return;
+    if (lastFetchedScopeRef.current === currentScopeKey) {
+      // Restored from last session snapshot — DO NOT auto-refresh on launch!
+      return;
+    }
+    lastFetchedScopeRef.current = currentScopeKey;
+    scrollTopRef.current = 0;
+    void loadFeed(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentScopeKey, groups.length > 0]);
+
+  // Sync favorite articles when tab/folder changes or when background image hydration finishes
+  useEffect(() => {
+    if (activeTab === 'favorites') {
+      void api.getFavoriteArticles(selectedFavFolderId).then((res) => setFavoriteArticles(res.items));
+    }
+  }, [activeTab, selectedFavFolderId]);
+
+  useEffect(() => {
+    const onAssetsUpdated = () => {
+      void refreshFavorites();
+    };
+    window.addEventListener('rss-fav-assets-updated', onAssetsUpdated);
+    return () => window.removeEventListener('rss-fav-assets-updated', onAssetsUpdated);
+  }, [refreshFavorites]);
+
+  // Poll running offline-cache jobs
+  const hasRunningJob = useMemo(() => jobs.some((j) => j.status === 'running'), [jobs]);
+  useEffect(() => {
+    const currentRunning = new Set(jobs.filter((j) => j.status === 'running').map((j) => j.jobId));
+    const finished = Array.from(prevRunningJobsRef.current).filter((id) => !currentRunning.has(id));
+    prevRunningJobsRef.current = currentRunning;
+
+    if (finished.length > 0) {
+      for (const jid of finished) {
+        const doneJob = jobs.find((j) => j.jobId === jid);
+        if (doneJob) {
+          if (doneJob.status === 'completed') {
+            showToast(
+              `「${doneJob.groupName}」离线缓存完成：新增 ${doneJob.downloadedArticles} 篇，图片 ${doneJob.downloadedImages} 张`
+            );
+          } else if (doneJob.status === 'cancelled') {
+            showToast(`已取消「${doneJob.groupName}」离线缓存`);
+          } else if (doneJob.status === 'failed') {
+            showToast(`「${doneJob.groupName}」缓存失败：${doneJob.error || '未知错误'}`);
+          }
+        }
+      }
+      void refreshOfflineCache();
+    }
+  }, [jobs, refreshOfflineCache, showToast]);
+
+  useEffect(() => {
+    if (!hasRunningJob) return;
+    const timer = setInterval(() => {
+      void api.getDownloadJobs().then((res) => setJobs(res.items)).catch(() => undefined);
+    }, 800);
+    return () => clearInterval(timer);
+  }, [hasRunningJob]);
+
+  // Open an article in the reader
+  const openArticle = useCallback(
+    async (
+      meta: { id: string; title: string; source?: string; sourceId?: string; date?: string; url?: string; img?: string },
+      opts?: { preferOffline?: boolean; groupId?: string; fallbackHtml?: string | null }
+    ) => {
+      const reqGen = ++articleReqGenRef.current;
+      setSelectedArticleId(meta.id);
+      setArticleDetail((prev) => (prev && prev.id === meta.id ? prev : null));
+      setMobileReaderOpen(true);
+      setArticleLoading(true);
+      setArticleError(null);
+
+      setReadIds((prev) => {
+        if (prev.has(meta.id)) return prev;
+        const next = new Set(prev);
+        next.add(meta.id);
+        return next;
+      });
+      void api.markRead({ articleId: meta.id, title: meta.title, source: meta.source || '' }).catch(() => undefined);
+
+      try {
+        const res = await api.getArticle(meta.id, {
+          offline: opts?.preferOffline,
+          groupId: opts?.groupId,
+        });
+        if (articleReqGenRef.current !== reqGen) return;
+        setArticleDetail({
+          ...res.item,
+          title: res.item.title || meta.title,
+          source: res.item.source || meta.source || '',
+          date: res.item.date || meta.date || '',
+          url: res.item.url || meta.url || '',
+          img: res.item.img || meta.img || '',
+        });
+      } catch (err) {
+        if (articleReqGenRef.current !== reqGen) return;
+        if (opts?.fallbackHtml) {
+          setArticleDetail({
+            id: meta.id,
+            title: meta.title,
+            sourceId: meta.sourceId || '',
+            source: meta.source || '',
+            date: meta.date || '',
+            url: meta.url || '',
+            img: meta.img || '',
+            content: opts.fallbackHtml,
+            isOffline: true,
+          });
+        } else {
+          setArticleDetail(null);
+          setArticleError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (articleReqGenRef.current === reqGen) {
+          setArticleLoading(false);
+        }
+      }
+    },
+    []
+  );
+
+  // Derived objects
+  const selectedGroup = useMemo(
+    () => groups.find((g) => g.id === selectedGroupId) || null,
+    [groups, selectedGroupId]
+  );
+
+  const totalFavoriteCount = useMemo(
+    () => favoriteFolders.reduce((sum, f) => sum + f.count, 0),
+    [favoriteFolders]
+  );
+
+  const activeFeedJob = useMemo(
+    () => jobs.find((j) => j.groupId === selectedGroupId && j.status === 'running') || null,
+    [jobs, selectedGroupId]
+  );
+
+  const currentArticleFavFolderIds = useMemo(
+    () => (articleDetail ? favoriteMap[articleDetail.id] || [] : []),
+    [articleDetail, favoriteMap]
+  );
+
+  const currentArticleFavFolderNames = useMemo(
+    () =>
+      currentArticleFavFolderIds
+        .map((fid) => favoriteFolders.find((f) => f.id === fid)?.name)
+        .filter((x): x is string => Boolean(x)),
+    [currentArticleFavFolderIds, favoriteFolders]
+  );
+
+  // Actions
+  const openGroupEditor = (
+    editing: NewsGroup | null,
+    returnTab: ActiveTab,
+    fromDrawer = false
+  ) => {
+    setGroupEditor({
+      editing,
+      returnTab: returnTab === 'custom-groups' ? 'feed' : returnTab,
+      returnDrawerOpen: fromDrawer,
+    });
+    setActiveTab('custom-groups');
+    setMobileReaderOpen(false);
+  };
+
+  const handleSaveGroup = async (payload: {
+    id?: string;
+    kind: 'custom' | 'official';
+    name: string;
+    mediaIds: string[];
+    keywords: string[];
+  }) => {
+    if (payload.kind === 'official' && payload.id) {
+      await api.updateOfficialGroup(payload.id, {
+        name: payload.name,
+        mediaIds: payload.mediaIds,
+        keywords: payload.keywords,
+      });
+      await refreshGroups();
+      if (selectedGroupId === payload.id) {
+        lastFetchedScopeRef.current = '';
+      }
+      showToast(`已保存默认分组「${payload.name}」本地配置`);
+      closeGroupEditor();
+      return;
+    }
+
+    if (payload.id) {
+      await api.updateCustomGroup(payload.id, {
+        name: payload.name,
+        mediaIds: payload.mediaIds,
+        keywords: payload.keywords,
+      });
+      await refreshGroups();
+      if (selectedGroupId === payload.id) {
+        lastFetchedScopeRef.current = '';
+      }
+      showToast(`已更新分组「${payload.name}」`);
+      closeGroupEditor();
+    } else {
+      const res = await api.createCustomGroup({
+        name: payload.name,
+        mediaIds: payload.mediaIds,
+        keywords: payload.keywords,
+      });
+      await refreshGroups();
+      setSelectedGroupId(res.item.id);
+      setAdHocSource(null);
+      setActiveSearchKeyword('');
+      lastFetchedScopeRef.current = '';
+      showToast(`已添加分组「${payload.name}」`);
+      setActiveTab('feed');
+    }
+  };
+
+  const handleDeleteCustomGroup = async (g: NewsGroup) => {
+    await api.deleteCustomGroup(g.id);
+    const updated = await refreshGroups();
+    if (selectedGroupId === g.id && updated.length > 0) {
+      setSelectedGroupId(updated[0].id);
+      lastFetchedScopeRef.current = '';
+    }
+    showToast(`已删除分组「${g.name}」`);
+    closeGroupEditor();
+  };
+
+  const handleResetOfficialGroup = async (g: NewsGroup) => {
+    const res = await api.resetOfficialGroupOverride(g.id);
+    await refreshGroups();
+    if (selectedGroupId === g.id) {
+      lastFetchedScopeRef.current = '';
+    }
+    showToast(`已恢复「${res.item?.name || g.name}」默认配置`);
+    closeGroupEditor();
+  };
+
+  const handleStartBatchOfflineCache = async (opts: {
+    groupId: string;
+    count: number;
+    includeImages: boolean;
+    forceRefresh: boolean;
+  }) => {
+    const res = await api.startGroupDownload(opts);
+    setJobs((prev) => [res.job, ...prev.filter((j) => j.jobId !== res.job.jobId)]);
+    showToast(`已启动「${res.job.groupName}」离线缓存（最多 ${opts.count} 篇）`);
+  };
+
+  const handleCancelJob = async (jobId: string) => {
+    await api.cancelDownloadJob(jobId);
+    const res = await api.getDownloadJobs();
+    setJobs(res.items);
+  };
+
+  const handleShareArticle = async () => {
+    if (!articleDetail) return;
+    try {
+      const outcome = await api.shareArticle({
+        title: articleDetail.title,
+        url: articleDetail.url,
+      });
+      if (outcome === 'copied') {
+        showToast('已复制文章标题和链接，可直接粘贴分享');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/cancel/i.test(msg)) {
+        showToast(`分享失败：${msg}`);
+      }
+    }
+  };
+
+  const handleSaveFavoriteToFolder = async (opts: { folderId?: string; folderName?: string; note: string }) => {
+    if (!articleDetail) return;
+    const hasImages = Boolean(articleDetail.img) || /<img\b/i.test(articleDetail.content || '');
+    const saved = await api.saveFavoriteArticle({
+      folderId: opts.folderId,
+      folderName: opts.folderName,
+      articleId: articleDetail.id,
+      title: articleDetail.title,
+      sourceId: articleDetail.sourceId,
+      source: articleDetail.source,
+      img: articleDetail.img || '',
+      date: articleDetail.date,
+      url: articleDetail.url,
+      contentHtml: articleDetail.content,
+      note: opts.note,
+      includeImages: true,
+      backgroundImages: true,
+    });
+    await refreshFavorites();
+    setArticleDetail((prev) => (prev ? { ...prev, isOffline: true } : prev));
+    if (saved.item.assetCount > 0) {
+      showToast(
+        `已收藏至「${saved.item.folderName}」（已离线 ${formatBytes(saved.item.totalBytes)}，含 ${saved.item.assetCount} 图）`
+      );
+    } else if (hasImages) {
+      showToast(`已收藏至「${saved.item.folderName}」（配图正在后台离线）`);
+      if (!isNativeApp()) {
+        window.setTimeout(() => {
+          void refreshFavorites();
+        }, 3000);
+      }
+    } else {
+      showToast(`已收藏至「${saved.item.folderName}」`);
+    }
+  };
+
+  const handleRemoveFavoriteFromFolder = async (articleId: string, folderId: string) => {
+    await api.removeFavoriteArticle(articleId, folderId);
+    await refreshFavorites();
+    showToast('已移除收藏并清理本地文件');
+  };
+
+  const handleCancelCurrentFavorite = async () => {
+    if (!articleDetail || currentArticleFavFolderIds.length === 0 || cancellingFavRef.current) return;
+    cancellingFavRef.current = true;
+    try {
+      const targetId = articleDetail.id;
+      const folderIds = [...currentArticleFavFolderIds];
+      for (const fid of folderIds) {
+        await api.removeFavoriteArticle(targetId, fid);
+      }
+      await refreshFavorites();
+      showToast('已取消收藏并清理本地文件');
+    } finally {
+      cancellingFavRef.current = false;
+    }
+  };
+
+  const handleBatchRemoveFavorites = async (items: Array<{ articleId: string; folderId: string }>) => {
+    for (const it of items) {
+      await api.removeFavoriteArticle(it.articleId, it.folderId);
+    }
+    await refreshFavorites();
+    showToast(items.length === 1 ? '已移除该篇收藏并清理本地文件' : `已批量移除 ${items.length} 篇收藏`);
+  };
+
+  const handleBatchMoveFavorites = async (
+    items: Array<{ articleId: string; folderId: string }>,
+    toFolderId: string
+  ) => {
+    for (const it of items) {
+      await api.moveFavoriteArticle(it.articleId, it.folderId, toFolderId);
+    }
+    await refreshFavorites();
+    showToast(items.length === 1 ? '已移动至目标收藏分组' : `已移动 ${items.length} 篇至目标收藏分组`);
+  };
+
+  const handleAddCustomRssSource = async (payload: { url: string; name?: string }) => {
+    const res = await api.addCustomRssSource(payload);
+    await refreshSources(false);
+    setAdHocSource(res.item);
+    setActiveSearchKeyword('');
+    setActiveTab('feed');
+    setMobileReaderOpen(false);
+    lastFetchedScopeRef.current = '';
+    showToast(`已添加「${res.item.name}」（获取 ${res.fetchedCount} 篇资讯）`);
+  };
+
+  const handleConfirmDeleteCustomRss = async () => {
+    if (!deleteRssTarget) return;
+    const target = deleteRssTarget;
+    setDeleteRssTarget(null);
+    await api.deleteCustomRssSource(target.id);
+    await refreshSources(false);
+    if (adHocSource?.id === target.id) {
+      setAdHocSource(null);
+      lastFetchedScopeRef.current = '';
+    }
+    showToast(`已删除自定义源「${target.name}」`);
+  };
+
+  const handleImportBackup = async (data: unknown, mode: 'merge' | 'replace') => {
+    const res = await api.importBackup(data, mode);
+    await Promise.all([
+      refreshGroups(),
+      refreshSources(),
+      refreshFavorites(),
+      api.getReadHistory().then((r) => setReadIds(new Set(r.ids))),
+    ]);
+    showToast(
+      `备份导入完成：分组 ${res.summary.customGroups}，收藏夹 ${res.summary.favoriteFolders}，收藏文章 ${res.summary.favoriteArticles}`
+    );
+  };
+
+  const cycleFontScale = () => {
+    const idx = FONT_CYCLE.indexOf(fontScale);
+    setFontScale(FONT_CYCLE[(idx + 1) % FONT_CYCLE.length]);
+  };
+
+  const isWideMiddle = activeTab === 'settings' || activeTab === 'custom-groups';
+  const hideMobileBottomNav = (mobileReaderOpen && !isWideMiddle) || activeTab === 'custom-groups';
+
+  useEdgeSafeDrawerSwipe({
+    enabled:
+      !mobileReaderOpen &&
+      activeTab !== 'custom-groups' &&
+      !favoriteModalOpen &&
+      !cacheModalGroup &&
+      !addRssModalOpen &&
+      !deleteRssTarget,
+    drawerOpen,
+    onOpen: () => setDrawerOpen(true),
+    onClose: () => setDrawerOpen(false),
+  });
+
+  // Single tap on active "新闻" button -> smooth scroll to top; double tap (<= 320ms) -> scroll to top & refresh
+  const handleNewsTabClick = useCallback(() => {
+    if (activeTab !== 'feed' || mobileReaderOpen) {
+      lastNewsTapAtRef.current = 0;
+      setActiveTab('feed');
+      setMobileReaderOpen(false);
+      return;
+    }
+    const now = Date.now();
+    if (now - lastNewsTapAtRef.current <= 320) {
+      lastNewsTapAtRef.current = 0;
+      setFeedScrollTopTick((n) => n + 1);
+      if (!feedLoading) {
+        void loadFeed(false);
+      }
+    } else {
+      lastNewsTapAtRef.current = now;
+      setFeedScrollTopTick((n) => n + 1);
+    }
+  }, [activeTab, mobileReaderOpen, feedLoading, loadFeed]);
+
+  return (
+    <>
+      <div
+        className={`app-shell ${isWideMiddle ? 'wide-middle' : ''} ${
+          sidebarCollapsed ? 'sidebar-collapsed' : ''
+        } ${mobileReaderOpen && !isWideMiddle ? 'reader-open' : ''} ${
+          activeTab === 'custom-groups' ? 'subpage-open' : ''
+        }`}
+      >
+        <Sidebar
+          open={drawerOpen}
+          onClose={() => setDrawerOpen(false)}
+          onCollapseDesktop={() => setSidebarCollapsed(true)}
+          activeTab={activeTab}
+          onSelectTab={(tab) => {
+            setActiveTab(tab);
+            setMobileReaderOpen(false);
+          }}
+          onNewsTabClick={handleNewsTabClick}
+          groups={groups}
+          sources={sources}
+          selectedGroupId={selectedGroupId}
+          adHocSourceId={adHocSource?.id || null}
+          onSelectGroup={(id) => {
+            setSelectedGroupId(id);
+            setAdHocSource(null);
+            setActiveSearchKeyword('');
+            setMobileReaderOpen(false);
+          }}
+          onSelectSource={(src) => {
+            setAdHocSource(src);
+            setActiveSearchKeyword('');
+            setActiveTab('feed');
+            setMobileReaderOpen(false);
+          }}
+          onOpenAddRssSource={() => setAddRssModalOpen(true)}
+          onDeleteCustomSource={(src) => setDeleteRssTarget(src)}
+          onCreateGroup={() => openGroupEditor(null, activeTab, drawerOpen)}
+          onEditGroup={(g) => openGroupEditor(g, activeTab, drawerOpen)}
+          onOpenSettings={() => {
+            setActiveTab('settings');
+            setMobileReaderOpen(false);
+          }}
+          favoriteCount={totalFavoriteCount}
+        />
+
+        {activeTab === 'feed' && (
+          <FeedList
+            group={selectedGroup}
+            adHocSource={adHocSource}
+            onClearAdHocSource={() => setAdHocSource(null)}
+            items={feedItems}
+            loading={feedLoading}
+            loadingMore={feedLoadingMore}
+            hasMore={Boolean(feedCursor) && !offlineFallback}
+            offlineFallback={offlineFallback}
+            selectedArticleId={selectedArticleId}
+            readIds={readIds}
+            favoriteMap={favoriteMap}
+            offlineCacheIds={offlineCacheIds}
+            activeJob={activeFeedJob}
+            initialScrollTop={scrollTopRef.current}
+            scrollTopTrigger={feedScrollTopTick}
+            onScrollTopChange={(top) => {
+              scrollTopRef.current = top;
+            }}
+            onOpenDrawer={handleOpenSidebar}
+            onRefresh={() => void loadFeed(false)}
+            onLoadMore={() => void loadFeed(true)}
+            onSelectArticle={(it) => void openArticle(it)}
+            onOpenCacheModal={(g) => setCacheModalGroup(g)}
+            onCancelJob={(jid) => void handleCancelJob(jid)}
+            onGlobalKeywordSearch={(kw) => setActiveSearchKeyword(kw)}
+            activeSearchKeyword={activeSearchKeyword}
+            onClearSearchKeyword={() => setActiveSearchKeyword('')}
+          />
+        )}
+
+        {activeTab === 'favorites' && (
+          <FavoritesView
+            folders={favoriteFolders}
+            selectedFolderId={selectedFavFolderId}
+            onSelectFolder={setSelectedFavFolderId}
+            articles={favoriteArticles}
+            selectedArticleId={selectedArticleId}
+            onSelectArticle={(fav) =>
+              void openArticle(
+                {
+                  id: fav.articleId,
+                  title: fav.title,
+                  sourceId: fav.sourceId,
+                  source: fav.source,
+                  date: fav.date,
+                  url: fav.url,
+                  img: fav.localCover || fav.img,
+                },
+                { preferOffline: true, groupId: fav.folderId, fallbackHtml: fav.contentHtml }
+              )
+            }
+            onCreateFolder={async (name, color) => {
+              await api.createFavoriteFolder(name, color);
+              await refreshFavorites();
+              showToast(`已创建收藏分组「${name}」`);
+            }}
+            onDeleteFolder={async (folder) => {
+              await api.deleteFavoriteFolder(folder.id);
+              setSelectedFavFolderId('all');
+              await refreshFavorites('all');
+              showToast(`已删除收藏分组「${folder.name}」`);
+            }}
+            onBatchMoveArticles={handleBatchMoveFavorites}
+            onBatchRemoveArticles={handleBatchRemoveFavorites}
+            onOpenDrawer={handleOpenSidebar}
+            registerExitSelection={(fn) => {
+              exitSelectionRef.current = fn;
+            }}
+          />
+        )}
+
+        {activeTab === 'custom-groups' && (
+          <CustomGroupsView
+            editing={groupEditor.editing}
+            sources={sources}
+            onBack={closeGroupEditor}
+            onSaveGroup={handleSaveGroup}
+            onDeleteCustomGroup={handleDeleteCustomGroup}
+            onResetOfficialGroup={handleResetOfficialGroup}
+          />
+        )}
+
+        {activeTab === 'settings' && (
+          <SettingsView
+            theme={theme}
+            onChangeTheme={setTheme}
+            fontScale={fontScale}
+            onChangeFontScale={setFontScale}
+            offlineCacheGroups={offlineCacheGroups}
+            onDeleteOfflineCacheGroup={async (gid, gname) => {
+              await api.deleteOfflineGroup(gid);
+              await refreshOfflineCache();
+              showToast(`已清理「${gname}」离线缓存`);
+            }}
+            onClearAllOfflineCache={async () => {
+              await api.clearAllOfflineCache();
+              await refreshOfflineCache();
+              showToast('已清空全部离线缓存');
+            }}
+            onImportBackup={handleImportBackup}
+            onClearHistory={async () => {
+              await api.clearReadHistory();
+              setReadIds(new Set());
+              showToast('已清空阅读记录');
+            }}
+            onOpenDrawer={handleOpenSidebar}
+          />
+        )}
+
+        {!isWideMiddle && (
+          <ArticleReader
+            article={articleDetail}
+            loading={articleLoading}
+            error={articleError}
+            fontScale={fontScale}
+            onCycleFontScale={cycleFontScale}
+            isFavorited={currentArticleFavFolderIds.length > 0}
+            favoriteFolderNames={currentArticleFavFolderNames}
+            isCachedOffline={Boolean(articleDetail && offlineCacheIds.has(articleDetail.id))}
+            onOpenFavoriteModal={() => setFavoriteModalOpen(true)}
+            onCancelFavorite={() => void handleCancelCurrentFavorite()}
+            onShareArticle={() => void handleShareArticle()}
+            onBackMobile={() => setMobileReaderOpen(false)}
+          />
+        )}
+      </div>
+
+      {/* Mobile Bottom Navigation (3 tabs: 新闻 / 收藏 / 设置; hidden in article reader & subpages) */}
+      {!hideMobileBottomNav && (
+        <nav className="mobile-bottom-nav" aria-label="移动端底部导航">
+          <button
+            type="button"
+            className={`mobile-nav-btn ${activeTab === 'feed' ? 'active' : ''}`}
+            onClick={handleNewsTabClick}
+          >
+            <Newspaper size={19} />
+            <span>新闻</span>
+          </button>
+          <button
+            type="button"
+            className={`mobile-nav-btn ${activeTab === 'favorites' ? 'active' : ''}`}
+            onClick={() => {
+              setActiveTab('favorites');
+              setMobileReaderOpen(false);
+            }}
+          >
+            <Bookmark size={19} />
+            <span>收藏</span>
+          </button>
+          <button
+            type="button"
+            className={`mobile-nav-btn ${activeTab === 'settings' ? 'active' : ''}`}
+            onClick={() => {
+              setActiveTab('settings');
+              setMobileReaderOpen(false);
+            }}
+          >
+            <Settings size={19} />
+            <span>设置</span>
+          </button>
+        </nav>
+      )}
+
+      {/* Modals */}
+      {favoriteModalOpen && articleDetail && (
+        <FavoriteModal
+          article={articleDetail}
+          currentGroupName={adHocSource?.name || selectedGroup?.name || ''}
+          folders={favoriteFolders}
+          currentFolderIds={currentArticleFavFolderIds}
+          onClose={() => setFavoriteModalOpen(false)}
+          onSaveToFolder={handleSaveFavoriteToFolder}
+          onRemoveFromFolder={(fid) => handleRemoveFavoriteFromFolder(articleDetail.id, fid)}
+        />
+      )}
+
+      {cacheModalGroup && (
+        <DownloadModal
+          group={cacheModalGroup}
+          onClose={() => setCacheModalGroup(null)}
+          onStart={handleStartBatchOfflineCache}
+        />
+      )}
+
+      {addRssModalOpen && (
+        <AddRssSourceModal
+          onClose={() => setAddRssModalOpen(false)}
+          onAdd={handleAddCustomRssSource}
+        />
+      )}
+
+      {deleteRssTarget && (
+        <ConfirmModal
+          title="删除自定义 RSS 源"
+          message={`确定删除「${deleteRssTarget.name}」吗？已收藏的文章会保留在收藏夹中不受影响。`}
+          confirmText="确认删除"
+          danger
+          onCancel={() => setDeleteRssTarget(null)}
+          onConfirm={() => void handleConfirmDeleteCustomRss()}
+        />
+      )}
+
+      {/* Toasts */}
+      <div className="toast-container" aria-live="polite">
+        {toasts.map((t) => (
+          <div key={t.id} className="toast">
+            {t.text}
+          </div>
+        ))}
+      </div>
+    </>
+  );
+}

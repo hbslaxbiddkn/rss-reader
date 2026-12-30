@@ -1,0 +1,39 @@
+[package]
+name = "rss-reader-tauri"
+version = "1.0.0"
+description = "RSS Reader - Lightweight Windows Desktop Client (Tauri 2 + Rust)"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+axum = { version = "0.8" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "native-tls", "gzip", "deflate"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rust-embed = "8"
+mime_guess = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+sha1 = "0.10"
+hex = "0.4"
+rand = "0.8"
+url = "2"
+percent-encoding = "2"
+futures-util = "0.3"
+regex = "1"
+open = "5"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

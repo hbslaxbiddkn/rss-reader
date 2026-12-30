@@ -1,0 +1,47 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+dist-server/
+release/
+*.tsbuildinfo
+
+# Local user data & backups (NEVER commit personal RSS data)
+data/
+data.bak*/
+*.db
+*.db-shm
+*.db-wal
+
+# Desktop / Tauri / Electron caches
+src-tauri/target/
+
+# Android generated files
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/assets/public/
+android/local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# iOS generated / platform-specific symlink files (regenerated on macOS via `npx cap sync ios`)
+ios/App/App/public/
+ios/App/App/capacitor.config.json
+ios/App/App/config.xml
+ios/App/CapApp-SPM/symlinks/
+ios/App/CapApp-SPM/Package.resolved
+ios/App/build/
+ios/DerivedData/
+*.ipa
+*.xcarchive
+*.p12
+*.mobileprovision
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

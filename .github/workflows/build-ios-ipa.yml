@@ -1,0 +1,157 @@
+name: Build iOS Unsigned IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_version:
+        description: "CFBundleShortVersionString (leave blank to use project default)"
+        required: false
+        default: ""
+      build_number:
+        description: "CFBundleVersion (leave blank to use GitHub run number)"
+        required: false
+        default: ""
+      bundle_id:
+        description: "Optional Bundle ID override (leave blank for com.rssreader.app)"
+        required: false
+        default: ""
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - "src/**"
+      - "public/**"
+      - "ios/**"
+      - "index.html"
+      - "capacitor.config.ts"
+      - "vite.config.ts"
+      - "tsconfig.json"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/build-ios-ipa.yml"
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ios-unsigned-ipa:
+    name: Build Unsigned iOS IPA (Apple Silicon macOS)
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Typecheck and build web bundle
+        run: |
+          npm run typecheck
+          npm run build:web
+
+      - name: Sync Capacitor iOS project
+        run: npx cap sync ios
+
+      - name: Inspect Xcode environment and schemes
+        run: |
+          xcodebuild -version
+          xcodebuild -project ios/App/App.xcodeproj -list
+
+      - name: Build unsigned iOS Release App (arm64 device)
+        env:
+          INPUT_VERSION: ${{ inputs.app_version }}
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+          INPUT_BUNDLE_ID: ${{ inputs.bundle_id }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ -n "$INPUT_VERSION" ]; then
+            EXTRA_ARGS+=("MARKETING_VERSION=$INPUT_VERSION")
+          fi
+          BUILD_NUM="${INPUT_BUILD_NUMBER:-${GITHUB_RUN_NUMBER}}"
+          EXTRA_ARGS+=("CURRENT_PROJECT_VERSION=$BUILD_NUM")
+          if [ -n "$INPUT_BUNDLE_ID" ]; then
+            EXTRA_ARGS+=("PRODUCT_BUNDLE_IDENTIFIER=$INPUT_BUNDLE_ID")
+          fi
+
+          xcodebuild \
+            -project ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath ios/build/DerivedData \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            ENABLE_BITCODE=NO \
+            "${EXTRA_ARGS[@]}" \
+            build
+
+      - name: Package and verify unsigned IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="ios/build/DerivedData/Build/Products/Release-iphoneos/App.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: Expected built app bundle at $APP_PATH"
+            ls -la ios/build/DerivedData/Build/Products/Release-iphoneos || true
+            exit 1
+          fi
+
+          rm -rf ios/build/Payload ios/build/*.ipa
+          mkdir -p ios/build/Payload
+          ditto "$APP_PATH" ios/build/Payload/App.app
+          rm -rf ios/build/Payload/App.app/_CodeSignature
+
+          # Smoke verify critical bundle contents and minimum iOS target
+          test -f ios/build/Payload/App.app/Info.plist
+          test -f ios/build/Payload/App.app/public/index.html
+          test -f ios/build/Payload/App.app/capacitor.config.json
+          test -f ios/build/Payload/App.app/App
+          lipo -info ios/build/Payload/App.app/App
+          MIN_IOS="$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' ios/build/Payload/App.app/Info.plist)"
+          echo "MinimumOSVersion=$MIN_IOS"
+          if [ "$MIN_IOS" != "15.0" ]; then
+            echo "ERROR: Expected MinimumOSVersion=15.0, got $MIN_IOS"
+            exit 1
+          fi
+
+          IPA_NAME="RSSReader-ios-unsigned.ipa"
+          (cd ios/build && zip -qry "$IPA_NAME" Payload)
+          ls -lh "ios/build/$IPA_NAME"
+
+          {
+            echo "## RSSReader iOS Unsigned IPA"
+            echo ""
+            echo "- Artifact: \`$IPA_NAME\`"
+            echo "- Arch: \`$(lipo -archs ios/build/Payload/App.app/App)\`"
+            echo "- Min iOS: \`$MIN_IOS\`"
+            echo "- Bundle ID: \`$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' ios/build/Payload/App.app/Info.plist)\`"
+            echo "- Version: \`$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' ios/build/Payload/App.app/Info.plist) ($(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' ios/build/Payload/App.app/Info.plist))\`"
+            echo ""
+            echo "### Sideload on Windows (Free Apple ID)"
+            echo "1. Download the \`RSSReader-ios-unsigned\` artifact ZIP and extract \`RSSReader-ios-unsigned.ipa\`."
+            echo "2. Install via **Sideloadly** or **AltStore** over USB (or Wi-Fi refresh) using your Apple ID."
+            echo "3. On iPhone: **Settings -> General -> VPN & Device Management** -> trust your developer certificate, and enable **Developer Mode** under Privacy & Security if prompted (iOS 16+)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RSSReader-ios-unsigned
+          path: ios/build/RSSReader-ios-unsigned.ipa
+          retention-days: 30
+          if-no-files-found: error

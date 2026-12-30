@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0.15" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#EFEFF4"/>
+    </linearGradient>
+    <linearGradient id="sheet" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2889FF"/>
+      <stop offset="100%" stop-color="#005BE6"/>
+    </linearGradient>
+    <filter id="sh" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <feDropShadow dx="0" dy="20" stdDeviation="22" flood-color="#0047B3" flood-opacity="0.22"/>
+    </filter>
+  </defs>
+  <rect x="12" y="12" width="1000" height="1000" rx="224" fill="url(#bg)" stroke="#E2E5EC" stroke-width="24"/>
+  <g filter="url(#sh)">
+    <path d="M 714 286 H 754 Q 818 286 818 350 V 734 Q 818 798 754 798 H 714 Q 684 798 684 768 V 316 Q 684 286 714 286 Z" fill="#64C4FF" fill-opacity="0.82"/>
+    <path d="M 282 206 H 626 Q 702 206 702 282 V 742 Q 702 818 626 818 H 282 Q 206 818 206 742 V 282 Q 206 206 282 206 Z" fill="url(#sheet)"/>
+  </g>
+  <text x="454" y="404" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, Arial, sans-serif" font-weight="900" font-size="154" letter-spacing="2" fill="#FFFFFF">RSS</text>
+  <rect x="278" y="468" width="128" height="128" rx="28" fill="#FFFFFF" fill-opacity="0.90"/>
+  <rect x="434" y="476" width="196" height="42" rx="21" fill="#FFFFFF" fill-opacity="0.90"/>
+  <rect x="434" y="546" width="144" height="42" rx="21" fill="#FFFFFF" fill-opacity="0.90"/>
+  <rect x="278" y="646" width="352" height="44" rx="22" fill="#FFFFFF" fill-opacity="0.90"/>
+</svg>
