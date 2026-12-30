@@ -1262,6 +1262,7 @@ export default function App() {
             article={articleDetail}
             loading={articleLoading}
             error={articleError}
+            mobileOpen={mobileReaderOpen}
             fontScale={fontScale}
             onCycleFontScale={cycleFontScale}
             isFavorited={currentArticleFavFolderIds.length > 0}

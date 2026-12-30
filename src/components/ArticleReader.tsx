@@ -15,6 +15,7 @@ interface ArticleReaderProps {
   article: ArticleDetail | null;
   loading: boolean;
   error: string | null;
+  mobileOpen?: boolean;
   fontScale: FontScale;
   onCycleFontScale: () => void;
   isFavorited: boolean;
@@ -26,10 +27,29 @@ interface ArticleReaderProps {
   onBackMobile: () => void;
 }
 
+function pauseAllMedia(container: HTMLElement | null): void {
+  if (!container) return;
+  container.querySelectorAll<HTMLMediaElement>('video, audio').forEach((el) => {
+    try {
+      el.pause();
+    } catch {
+      // ignore
+    }
+  });
+  try {
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = 'none';
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export const ArticleReader: React.FC<ArticleReaderProps> = ({
   article,
   loading,
   error,
+  mobileOpen = true,
   fontScale,
   onCycleFontScale,
   isFavorited,
@@ -40,6 +60,7 @@ export const ArticleReader: React.FC<ArticleReaderProps> = ({
   onShareArticle,
   onBackMobile,
 }) => {
+  const readerPaneRef = useRef<HTMLElement | null>(null);
   const readerScrollRef = useRef<HTMLDivElement | null>(null);
   const readerContentRef = useRef<HTMLDivElement | null>(null);
 
@@ -192,9 +213,19 @@ export const ArticleReader: React.FC<ArticleReaderProps> = ({
 
     root.querySelectorAll<HTMLMediaElement>('video, audio').forEach(bindMediaFallback);
     return () => {
+      pauseAllMedia(root);
       cleanups.forEach((fn) => fn());
     };
-  }, [sanitizedHtml]);
+  }, [sanitizedHtml, loading]);
+
+  // Pause all embedded audio/video immediately when mobile/tablet overlay hides the reader pane
+  useEffect(() => {
+    if (mobileOpen) return;
+    const pane = readerPaneRef.current;
+    if (!pane || window.getComputedStyle(pane).display === 'none') {
+      pauseAllMedia(pane);
+    }
+  }, [mobileOpen]);
 
   const handleToolbarTap = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement;
@@ -217,13 +248,16 @@ export const ArticleReader: React.FC<ArticleReaderProps> = ({
   }
 
   return (
-    <main className="reader-pane" aria-label="文章阅读器">
+    <main ref={readerPaneRef} className="reader-pane" aria-label="文章阅读器">
       <div className="reader-toolbar" onClick={handleToolbarTap}>
         <div className="reader-toolbar-left">
           <button
             type="button"
             className="topbar-action mobile-only"
-            onClick={onBackMobile}
+            onClick={() => {
+              pauseAllMedia(readerPaneRef.current);
+              onBackMobile();
+            }}
           >
             <ArrowLeft size={17} />
             <span>返回</span>
