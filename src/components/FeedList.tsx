@@ -467,6 +467,7 @@ export const FeedList: React.FC<FeedListProps> = ({
             onSubmit={(e) => {
               e.preventDefault();
               if (filterText.trim()) {
+                (document.activeElement as HTMLElement | null)?.blur();
                 onGlobalKeywordSearch(filterText.trim());
               }
             }}
@@ -474,6 +475,7 @@ export const FeedList: React.FC<FeedListProps> = ({
             <Search size={14} color="var(--text-muted)" />
             <input
               type="search"
+              enterKeyHint="search"
               value={filterText}
               onFocus={onSearchFocus}
               onBlur={onSearchBlur}
@@ -490,7 +492,7 @@ export const FeedList: React.FC<FeedListProps> = ({
                 }}
                 aria-label="清空输入"
               >
-                <X size={13} />
+                <X size={15} />
               </button>
             )}
           </form>

@@ -204,6 +204,10 @@ export function useMobileSwipeBack({
         if (dx >= LOCK_DISTANCE_PX) {
           if (dx >= absDy * HORIZONTAL_RATIO) {
             state.mode = 'dragging';
+            const active = document.activeElement as HTMLElement | null;
+            if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) {
+              active.blur();
+            }
           } else {
             state.mode = 'cancelled';
             return;

@@ -314,12 +314,23 @@ export const FavoritesView: React.FC<FavoritesViewProps> = ({
             <Search size={14} color="var(--text-muted)" />
             <input
               type="search"
+              enterKeyHint="search"
               value={searchText}
               onFocus={onSearchFocus}
               onBlur={onSearchBlur}
               onChange={(e) => setSearchText(e.target.value)}
               placeholder="搜索收藏标题、媒体或备注…"
             />
+            {searchText && (
+              <button
+                type="button"
+                className="mini-icon-btn"
+                onClick={() => setSearchText('')}
+                aria-label="清空输入"
+              >
+                <X size={15} />
+              </button>
+            )}
           </div>
         </div>
       </div>

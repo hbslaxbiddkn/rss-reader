@@ -93,6 +93,23 @@ function saveSessionSnapshot(snap: SessionSnapshot): void {
   }
 }
 
+function dismissActiveInput(): void {
+  try {
+    const active = document.activeElement as HTMLElement | null;
+    if (
+      active &&
+      (active.tagName === 'INPUT' ||
+        active.tagName === 'TEXTAREA' ||
+        active.tagName === 'SELECT' ||
+        active.isContentEditable)
+    ) {
+      active.blur();
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export default function App() {
   // Synchronously restore last session BEFORE first frame renders (zero blank start!)
   const initialSnapRef = useRef<SessionSnapshot | null | undefined>(undefined);
@@ -333,12 +350,20 @@ export default function App() {
   }, []);
 
   const handleOpenSidebar = useCallback(() => {
+    dismissActiveInput();
     if (window.matchMedia('(min-width: 1100px)').matches) {
       setSidebarCollapsed(false);
     } else {
       setDrawerOpen(true);
     }
   }, []);
+
+  // Dismiss active input focus & soft keyboard when drawer, detail reader, or tab changes (prevents iOS caret bleed-through)
+  useEffect(() => {
+    if (drawerOpen || mobileReaderOpen) {
+      dismissActiveInput();
+    }
+  }, [drawerOpen, mobileReaderOpen, activeTab]);
 
   const closeGroupEditor = useCallback(() => {
     setActiveTab(groupEditor.returnTab === 'custom-groups' ? 'feed' : groupEditor.returnTab);
