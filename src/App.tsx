@@ -1003,7 +1003,15 @@ export default function App() {
   };
 
   const isWideMiddle = activeTab === 'settings' || activeTab === 'custom-groups';
-  const hideMobileBottomNav = (mobileReaderOpen && !isWideMiddle) || activeTab === 'custom-groups';
+  const effectiveBaseTab: ActiveTab =
+    activeTab === 'custom-groups'
+      ? groupEditor.returnTab === 'custom-groups'
+        ? 'feed'
+        : groupEditor.returnTab
+      : activeTab;
+  const showFeedPane = effectiveBaseTab === 'feed';
+  const showFavoritesPane = effectiveBaseTab === 'favorites';
+  const showSettingsPane = effectiveBaseTab === 'settings';
 
   useEdgeSafeDrawerSwipe({
     enabled:
@@ -1025,12 +1033,14 @@ export default function App() {
   useMobileSwipeBack({
     enabled: mobileReaderOpen && !isWideMiddle && !drawerOpen && noBlockingModal,
     paneSelector: '.reader-pane',
+    underlaySelector: '.list-pane:not(.custom-groups-page)',
     onBack: () => setMobileReaderOpen(false),
   });
 
   useMobileSwipeBack({
     enabled: activeTab === 'custom-groups' && !drawerOpen && noBlockingModal,
     paneSelector: '.custom-groups-page',
+    underlaySelector: '.list-pane:not(.custom-groups-page)',
     onBack: closeGroupEditor,
   });
 
@@ -1104,7 +1114,7 @@ export default function App() {
           onRetryMetadata={() => void ensureMetadataLoaded({ force: true, silent: false })}
         />
 
-        {activeTab === 'feed' && (
+        {showFeedPane && (
           <FeedList
             group={selectedGroup}
             adHocSource={adHocSource}
@@ -1141,7 +1151,7 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'favorites' && (
+        {showFavoritesPane && (
           <FavoritesView
             folders={favoriteFolders}
             selectedFolderId={selectedFavFolderId}
@@ -1196,7 +1206,7 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'settings' && (
+        {showSettingsPane && (
           <SettingsView
             theme={theme}
             onChangeTheme={setTheme}
@@ -1241,9 +1251,8 @@ export default function App() {
         )}
       </div>
 
-      {/* Mobile Bottom Navigation (3 tabs: 新闻 / 收藏 / 设置; hidden in article reader & subpages) */}
-      {!hideMobileBottomNav && (
-        <nav className="mobile-bottom-nav" aria-label="移动端底部导航">
+      {/* Mobile Bottom Navigation (stays mounted beneath overlay detail/subpage for live swipe-back preview) */}
+      <nav className="mobile-bottom-nav" aria-label="移动端底部导航">
           <button
             type="button"
             className={`mobile-nav-btn ${activeTab === 'feed' ? 'active' : ''}`}
@@ -1275,7 +1284,6 @@ export default function App() {
             <span>设置</span>
           </button>
         </nav>
-      )}
 
       {/* Modals */}
       {favoriteModalOpen && articleDetail && (

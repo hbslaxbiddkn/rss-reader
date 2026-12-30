@@ -5,11 +5,14 @@ interface UseMobileSwipeBackOptions {
   enabled: boolean;
   /** CSS selector of the foreground pane that follows the finger */
   paneSelector: string;
+  /** Optional CSS selector of the underlying previous-page pane for iOS parallax preview */
+  underlaySelector?: string;
   /** Called once swipe-back completes */
   onBack: () => void;
 }
 
-const MOBILE_MAX_WIDTH = 1099;
+/** Matches @media (max-width: 767px) single-column stacked mobile layout */
+const MOBILE_STACK_MAX_WIDTH = 767;
 /** Left screen edge activation zone matching native iOS interactive pop gesture */
 const LEFT_EDGE_PX = 48;
 /** Horizontal movement required to lock into swipe-back */
@@ -22,6 +25,9 @@ const HORIZONTAL_RATIO = 1.6;
 const TRIGGER_WIDTH_RATIO = 0.26;
 const FLICK_VELOCITY_PX_PER_MS = 0.42;
 const FLICK_MIN_DX_PX = 42;
+/** Native iOS UINavigationController underlying view parallax offset ratio */
+const UNDERLAY_PARALLAX_RATIO = 0.24;
+const SCRIM_MAX_OPACITY = 0.16;
 
 const EXCLUDED_SELECTOR = 'input, textarea, select, [contenteditable]';
 
@@ -40,17 +46,17 @@ function hasHorizontalScrollableAncestor(target: HTMLElement | null): boolean {
 }
 
 /**
- * Native iOS-style left-edge interactive swipe-back gesture for full-screen mobile
- * detail views (ArticleReader, CustomGroupsView).
- * Uses passive touch listeners + rAF direct transforms for 60/120fps responsiveness.
+ * Native iOS-style left-edge interactive swipe-back gesture with live underlying
+ * page preview, parallax reveal, and dynamic dimming scrim.
  */
 export function useMobileSwipeBack({
   enabled,
   paneSelector,
+  underlaySelector,
   onBack,
 }: UseMobileSwipeBackOptions): void {
-  const optsRef = useRef({ enabled, paneSelector, onBack });
-  optsRef.current = { enabled, paneSelector, onBack };
+  const optsRef = useRef({ enabled, paneSelector, underlaySelector, onBack });
+  optsRef.current = { enabled, paneSelector, underlaySelector, onBack };
 
   useEffect(() => {
     const state = {
@@ -65,11 +71,32 @@ export function useMobileSwipeBack({
       rafId: null as number | null,
       pendingX: 0,
       finishTimer: null as number | null,
+      scrimEl: null as HTMLDivElement | null,
     };
 
     const getPane = () => document.querySelector<HTMLElement>(optsRef.current.paneSelector);
+    const getUnderlay = () =>
+      optsRef.current.underlaySelector
+        ? document.querySelector<HTMLElement>(optsRef.current.underlaySelector)
+        : null;
 
-    const clearStyles = (el?: HTMLElement | null) => {
+    const ensureScrim = (): HTMLDivElement => {
+      if (state.scrimEl && state.scrimEl.isConnected) return state.scrimEl;
+      const el = document.createElement('div');
+      el.className = 'swipe-back-scrim';
+      document.body.appendChild(el);
+      state.scrimEl = el;
+      return el;
+    };
+
+    const removeScrim = () => {
+      if (state.scrimEl) {
+        state.scrimEl.remove();
+        state.scrimEl = null;
+      }
+    };
+
+    const clearStyles = (el?: HTMLElement | null, underlayEl?: HTMLElement | null) => {
       if (state.rafId !== null) {
         cancelAnimationFrame(state.rafId);
         state.rafId = null;
@@ -83,6 +110,12 @@ export function useMobileSwipeBack({
         pane.classList.remove('swipe-back-dragging', 'swipe-back-animating');
         pane.style.transform = '';
       }
+      const underlay = underlayEl ?? getUnderlay();
+      if (underlay) {
+        underlay.classList.remove('swipe-back-underlay-dragging', 'swipe-back-underlay-animating');
+        underlay.style.transform = '';
+      }
+      removeScrim();
     };
 
     const scheduleTransform = (dx: number) => {
@@ -92,15 +125,30 @@ export function useMobileSwipeBack({
         state.rafId = null;
         const pane = getPane();
         if (!pane) return;
+        const width = Math.max(1, window.innerWidth);
+        const progress = Math.max(0, Math.min(1, state.pendingX / width));
+
         pane.classList.remove('swipe-back-animating');
         pane.classList.add('swipe-back-dragging');
         pane.style.transform = `translate3d(${state.pendingX}px, 0, 0)`;
+
+        const underlay = getUnderlay();
+        if (underlay) {
+          const offsetPx = -(1 - progress) * width * UNDERLAY_PARALLAX_RATIO;
+          underlay.classList.remove('swipe-back-underlay-animating');
+          underlay.classList.add('swipe-back-underlay-dragging');
+          underlay.style.transform = `translate3d(${offsetPx}px, 0, 0)`;
+        }
+
+        const scrim = ensureScrim();
+        scrim.classList.remove('animating');
+        scrim.style.opacity = String((1 - progress) * SCRIM_MAX_OPACITY);
       });
     };
 
     const onTouchStart = (e: TouchEvent) => {
       if (!optsRef.current.enabled) return;
-      if (window.innerWidth > MOBILE_MAX_WIDTH) return;
+      if (window.innerWidth > MOBILE_STACK_MAX_WIDTH) return;
       if (e.touches.length !== 1) {
         if (state.mode === 'dragging') clearStyles();
         state.mode = 'idle';
@@ -177,10 +225,11 @@ export function useMobileSwipeBack({
         return;
       }
       const dx = state.lastDx;
+      const width = Math.max(1, window.innerWidth);
       const elapsed = Math.max(1, performance.now() - state.startTime);
       const avgVelocity = dx / elapsed;
       const shouldBack =
-        dx >= window.innerWidth * TRIGGER_WIDTH_RATIO ||
+        dx >= width * TRIGGER_WIDTH_RATIO ||
         (dx >= FLICK_MIN_DX_PX && Math.max(state.velocity, avgVelocity) >= FLICK_VELOCITY_PX_PER_MS);
 
       state.mode = 'idle';
@@ -190,26 +239,41 @@ export function useMobileSwipeBack({
       }
 
       const pane = getPane();
+      const underlay = getUnderlay();
       if (!pane) {
+        clearStyles(pane, underlay);
         if (shouldBack) optsRef.current.onBack();
         return;
       }
 
       pane.classList.remove('swipe-back-dragging');
       pane.classList.add('swipe-back-animating');
+      if (underlay) {
+        underlay.classList.remove('swipe-back-underlay-dragging');
+        underlay.classList.add('swipe-back-underlay-animating');
+      }
+      if (state.scrimEl) {
+        state.scrimEl.classList.add('animating');
+      }
 
       if (shouldBack) {
-        pane.style.transform = `translate3d(${window.innerWidth}px, 0, 0)`;
+        pane.style.transform = `translate3d(${width}px, 0, 0)`;
+        if (underlay) underlay.style.transform = 'translate3d(0, 0, 0)';
+        if (state.scrimEl) state.scrimEl.style.opacity = '0';
         state.finishTimer = window.setTimeout(() => {
           state.finishTimer = null;
-          clearStyles(pane);
+          clearStyles(pane, underlay);
           optsRef.current.onBack();
         }, 190);
       } else {
         pane.style.transform = 'translate3d(0, 0, 0)';
+        if (underlay) {
+          underlay.style.transform = `translate3d(${-width * UNDERLAY_PARALLAX_RATIO}px, 0, 0)`;
+        }
+        if (state.scrimEl) state.scrimEl.style.opacity = String(SCRIM_MAX_OPACITY);
         state.finishTimer = window.setTimeout(() => {
           state.finishTimer = null;
-          clearStyles(pane);
+          clearStyles(pane, underlay);
         }, 200);
       }
     };
