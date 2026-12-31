@@ -118,8 +118,17 @@ pub fn extract_plain_text_and_images_rust(raw_html: &str, base_url: Option<&str>
         }
     }
 
-    let strip_scripts = Regex::new(r"(?is)<(script|style|noscript|iframe|svg)\b[^>]*>.*?</\1>").unwrap();
-    let no_script = strip_scripts.replace_all(raw_html, " ");
+    let mut no_script = raw_html.to_string();
+    for pat in [
+        r"(?is)<script\b[^>]*>.*?</script>",
+        r"(?is)<style\b[^>]*>.*?</style>",
+        r"(?is)<noscript\b[^>]*>.*?</noscript>",
+        r"(?is)<iframe\b[^>]*>.*?</iframe>",
+        r"(?is)<svg\b[^>]*>.*?</svg>",
+    ] {
+        let re = Regex::new(pat).unwrap();
+        no_script = re.replace_all(&no_script, " ").into_owned();
+    }
     let block_re = Regex::new(r"(?i)</?(p|div|br|h[1-6]|li|blockquote|pre|tr|section|article)\b[^>]*>").unwrap();
     let with_breaks = block_re.replace_all(&no_script, "\n");
     let tag_re = Regex::new(r"(?s)<[^>]+>").unwrap();
