@@ -796,6 +796,8 @@ input[type='search']::-webkit-search-results-decoration {
   -webkit-overflow-scrolling: touch;
   contain: layout style;
   transform: translateZ(0);
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
 }
 
 .ptr-indicator {
@@ -972,12 +974,16 @@ input[type='search']::-webkit-search-results-decoration {
   max-width: 100%;
   background: var(--bg-surface);
   overflow: hidden;
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
 }
 
 .reader-pane.swipe-back-dragging,
 .custom-groups-page.swipe-back-dragging {
   transition: none !important;
   will-change: transform;
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
   box-shadow: -8px 0 24px rgba(0, 0, 0, 0.16);
 }
 
@@ -985,17 +991,23 @@ input[type='search']::-webkit-search-results-decoration {
 .custom-groups-page.swipe-back-animating {
   transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
   will-change: transform;
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
   box-shadow: -8px 0 24px rgba(0, 0, 0, 0.16);
 }
 
 .swipe-back-underlay-dragging {
   transition: none !important;
   will-change: transform;
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
 }
 
 .swipe-back-underlay-animating {
   transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
   will-change: transform;
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
 }
 
 .swipe-back-scrim {
@@ -1571,6 +1583,9 @@ input[type='search']::-webkit-search-results-decoration {
 }
 
 @media (max-width: 767px) {
+  html, body, #root {
+    background: var(--bg-surface);
+  }
   .desktop-only-btn,
   .desktop-only-nav {
     display: none;

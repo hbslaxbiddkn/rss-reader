@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { flushSync } from 'react-dom';
 
 interface UseMobileSwipeBackOptions {
   /** Whether swipe-back is currently active (e.g. mobile reader or subpage is open) */
@@ -69,8 +70,10 @@ export function useMobileSwipeBack({
       velocity: 0,
       lastDx: 0,
       rafId: null as number | null,
+      underlayRafId: null as number | null,
       pendingX: 0,
       finishTimer: null as number | null,
+      finishListener: null as (() => void) | null,
       scrimEl: null as HTMLDivElement | null,
     };
 
@@ -96,19 +99,33 @@ export function useMobileSwipeBack({
       }
     };
 
+    const cancelPendingFinish = () => {
+      if (state.finishTimer !== null) {
+        window.clearTimeout(state.finishTimer);
+        state.finishTimer = null;
+      }
+      if (state.finishListener) {
+        state.finishListener();
+        state.finishListener = null;
+      }
+      if (state.underlayRafId !== null) {
+        cancelAnimationFrame(state.underlayRafId);
+        state.underlayRafId = null;
+      }
+    };
+
     const clearStyles = (el?: HTMLElement | null, underlayEl?: HTMLElement | null) => {
       if (state.rafId !== null) {
         cancelAnimationFrame(state.rafId);
         state.rafId = null;
       }
-      if (state.finishTimer !== null) {
-        window.clearTimeout(state.finishTimer);
-        state.finishTimer = null;
-      }
+      cancelPendingFinish();
       const pane = el ?? getPane();
       if (pane) {
         pane.classList.remove('swipe-back-dragging', 'swipe-back-animating');
         pane.style.transform = '';
+        pane.style.visibility = '';
+        pane.style.pointerEvents = '';
       }
       const underlay = underlayEl ?? getUnderlay();
       if (underlay) {
@@ -259,26 +276,73 @@ export function useMobileSwipeBack({
       if (state.scrimEl) {
         state.scrimEl.classList.add('animating');
       }
+      // Flush class swap before writing target transform so iOS WebKit never coalesces & skips the transition
+      void pane.offsetWidth;
+
+      const waitTransitionEnd = (onDone: () => void) => {
+        cancelPendingFinish();
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          cancelPendingFinish();
+          onDone();
+        };
+        const onEnd = (ev: TransitionEvent) => {
+          if (ev.target === pane && ev.propertyName === 'transform') {
+            done();
+          }
+        };
+        pane.addEventListener('transitionend', onEnd);
+        state.finishListener = () => pane.removeEventListener('transitionend', onEnd);
+        // Fallback strictly > 200ms CSS transition duration so slide-out completes before teardown
+        state.finishTimer = window.setTimeout(done, 260);
+      };
 
       if (shouldBack) {
         pane.style.transform = `translate3d(${width}px, 0, 0)`;
         if (underlay) underlay.style.transform = 'translate3d(0, 0, 0)';
         if (state.scrimEl) state.scrimEl.style.opacity = '0';
-        state.finishTimer = window.setTimeout(() => {
-          state.finishTimer = null;
-          clearStyles(pane, underlay);
-          optsRef.current.onBack();
-        }, 190);
+
+        waitTransitionEnd(() => {
+          // 1. Freeze pane off-screen & invisible BEFORE React commits display:none (eliminates 1-frame snap-back flash)
+          pane.classList.remove('swipe-back-dragging', 'swipe-back-animating');
+          pane.style.visibility = 'hidden';
+          pane.style.pointerEvents = 'none';
+          removeScrim();
+
+          // 2. Synchronously flush React state so .reader-pane becomes display:none within this exact frame
+          try {
+            flushSync(() => {
+              optsRef.current.onBack();
+            });
+          } catch {
+            optsRef.current.onBack();
+          }
+
+          // 3. Reset pane inline styles safely now that .reader-pane is already display:none
+          pane.style.transform = '';
+          pane.style.visibility = '';
+          pane.style.pointerEvents = '';
+
+          // 4. Release underlay compositing layer on the next animation frame after transition settled at 0,0,0
+          if (underlay) {
+            state.underlayRafId = requestAnimationFrame(() => {
+              state.underlayRafId = null;
+              underlay.classList.remove('swipe-back-underlay-dragging', 'swipe-back-underlay-animating');
+              underlay.style.transform = '';
+            });
+          }
+        });
       } else {
         pane.style.transform = 'translate3d(0, 0, 0)';
         if (underlay) {
           underlay.style.transform = `translate3d(${-width * UNDERLAY_PARALLAX_RATIO}px, 0, 0)`;
         }
         if (state.scrimEl) state.scrimEl.style.opacity = String(SCRIM_MAX_OPACITY);
-        state.finishTimer = window.setTimeout(() => {
-          state.finishTimer = null;
+        waitTransitionEnd(() => {
           clearStyles(pane, underlay);
-        }, 200);
+        });
       }
     };
 
@@ -295,4 +359,16 @@ export function useMobileSwipeBack({
       window.removeEventListener('touchcancel', finishTouch);
     };
   }, []);
+
+  // Ensure pane always starts clean when newly opened
+  useEffect(() => {
+    if (!enabled) return;
+    const pane = document.querySelector<HTMLElement>(paneSelector);
+    if (pane) {
+      pane.classList.remove('swipe-back-dragging', 'swipe-back-animating');
+      pane.style.transform = '';
+      pane.style.visibility = '';
+      pane.style.pointerEvents = '';
+    }
+  }, [enabled, paneSelector]);
 }
