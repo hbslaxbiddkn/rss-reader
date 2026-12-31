@@ -1343,7 +1343,7 @@ export default function App() {
             className={`mobile-nav-btn ${activeTab === 'feed' ? 'active' : ''}`}
             onClick={handleNewsTabClick}
           >
-            <Newspaper size={19} />
+            <Newspaper size={18} />
             <span>新闻</span>
           </button>
           <button
@@ -1354,7 +1354,7 @@ export default function App() {
               setMobileReaderOpen(false);
             }}
           >
-            <Bookmark size={19} />
+            <Bookmark size={18} />
             <span>收藏</span>
           </button>
           <button
@@ -1365,7 +1365,7 @@ export default function App() {
               setMobileReaderOpen(false);
             }}
           >
-            <Settings size={19} />
+            <Settings size={18} />
             <span>设置</span>
           </button>
         </nav>
