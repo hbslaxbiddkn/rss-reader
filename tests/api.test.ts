@@ -506,4 +506,191 @@ describe('RSS Reader End-to-End API & Storage Suite', () => {
     assert.equal(bytes.length, 1024);
     assert.ok(bytes.toString('latin1').includes('ftyp'), 'expected valid MP4 ftyp header');
   });
+
+  it('supports tiered browsing history, Scheme B fulltext search, LAN incremental sync, and weekly cold archive ZIP', async () => {
+    // 1. Mark read + save Scheme B snapshot + raw cold HTML
+    const aid1 = 'hist-tiered-1';
+    const aid2 = 'hist-tiered-2';
+    const mark1 = await api('/api/read-history', {
+      method: 'POST',
+      body: JSON.stringify({
+        articleId: aid1,
+        title: '热温冷分层历史测试文章',
+        source: '少数派',
+        sourceId: '18',
+        url: 'https://example.org/hist-1',
+        publishedAt: '2026-12-31T08:00:00Z',
+        device: 'desktop',
+      }),
+    });
+    assert.equal(mark1.status, 200);
+
+    const snap1 = await api('/api/read-history/snapshot', {
+      method: 'POST',
+      body: JSON.stringify({
+        articleId: aid1,
+        title: '热温冷分层历史测试文章',
+        source: '少数派',
+        sourceId: '18',
+        url: 'https://example.org/hist-1',
+        publishedAt: '2026-12-31T08:00:00Z',
+        rawHtml: '<p>正文包含独有检索词：熵减架构基准验证。</p><p>第二段用于方案B纯文本验证。</p>',
+        saveColdImages: false,
+        device: 'desktop',
+      }),
+    });
+    assert.equal(snap1.status, 200);
+
+    // 2. Fulltext search hits Scheme B body while title-only search does not
+    const titleOnly = await api(`/api/read-history?full=1&q=${encodeURIComponent('熵减架构基准验证')}`);
+    assert.equal(titleOnly.status, 200);
+    assert.equal(titleOnly.body.items.length, 0);
+
+    const fulltextHit = await api(
+      `/api/read-history?full=1&q=${encodeURIComponent('熵减架构基准验证')}&fulltext=1`
+    );
+    assert.equal(fulltextHit.status, 200);
+    assert.equal(fulltextHit.body.items.length, 1);
+    assert.equal(fulltextHit.body.items[0].articleId, aid1);
+    assert.equal(fulltextHit.body.items[0].hasContent, true);
+    const weekKey = fulltextHit.body.items[0].weekKey;
+    assert.ok(/^\d{4}-W\d{2}$/.test(weekKey), `expected ISO weekKey, got ${weekKey}`);
+
+    // 3. Export & idempotent merge JSONL
+    const jsonlRes = await fetch(`${baseUrl}/api/read-history/export/jsonl`);
+    assert.equal(jsonlRes.status, 200);
+    const jsonlText = await jsonlRes.text();
+    assert.ok(jsonlText.includes('熵减架构基准验证'));
+
+    const impJsonl = await api('/api/read-history/import/jsonl', {
+      method: 'POST',
+      body: JSON.stringify({ text: jsonlText, mode: 'merge' }),
+    });
+    assert.equal(impJsonl.status, 200);
+    assert.ok(impJsonl.body.mergedCount >= 1);
+
+    // 4. Temporary LAN Incremental Sync Receiver (PIN check + diff + push records/image + dedup)
+    const startLan = await api('/api/read-history/lan-sync/start', {
+      method: 'POST',
+      body: JSON.stringify({ port: 0 }),
+    });
+    assert.equal(startLan.status, 200);
+    assert.equal(startLan.body.status.running, true);
+    const { port: lanPort, pin } = startLan.body.status;
+    assert.equal(String(pin).length, 6);
+    const lanUrl = `http://127.0.0.1:${lanPort}`;
+
+    // Wrong PIN must be rejected with 401
+    const badPin = await fetch(`${lanUrl}/sync/ping`, { headers: { 'X-Sync-Pin': '000000' } });
+    assert.equal(badPin.status, 401);
+
+    // Correct PIN ping + diff
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64'
+    );
+    const cryptoMod = await import('node:crypto');
+    const imgSha1 = cryptoMod.createHash('sha1').update(pngBytes).digest('hex');
+
+    const diff1Res = await fetch(`${lanUrl}/sync/diff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Sync-Pin': pin },
+      body: JSON.stringify({
+        platform: 'ios',
+        articles: [{ articleId: aid2, lastReadAt: new Date().toISOString(), hasContent: true, hasColdHtml: true }],
+        imageHashes: [imgSha1],
+      }),
+    });
+    assert.equal(diff1Res.status, 200);
+    const diff1 = await diff1Res.json();
+    assert.deepEqual(diff1.needArticleIds, [aid2]);
+    assert.deepEqual(diff1.needImageHashes, [imgSha1]);
+    assert.ok(diff1.pcRecords.some((r: { articleId: string }) => r.articleId === aid1));
+
+    // Push mobile record + base64 image
+    const pushRecRes = await fetch(`${lanUrl}/sync/push-records`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Sync-Pin': pin },
+      body: JSON.stringify({
+        platform: 'ios',
+        records: [
+          {
+            articleId: aid2,
+            title: '手机端同步来的图文文章',
+            sourceId: '6',
+            source: 'IT之家',
+            url: 'https://example.org/hist-2',
+            publishedAt: '2026-12-31T09:00:00Z',
+            firstReadAt: new Date().toISOString(),
+            lastReadAt: new Date().toISOString(),
+            readCount: 1,
+            charCount: 20,
+            devices: ['ios'],
+            contentText: '来自 iPhone SE 的方案B纯文本内容',
+            imageUrls: ['https://example.org/pic.png'],
+            coldHtml: '<p>来自 iPhone 的离线 HTML</p><img src="https://example.org/pic.png" />',
+            coldImages: [{ sha1: imgSha1, ext: 'png', originalUrl: 'https://example.org/pic.png', bytes: pngBytes.length }],
+          },
+        ],
+      }),
+    });
+    assert.equal(pushRecRes.status, 200);
+
+    const pushImgRes = await fetch(`${lanUrl}/sync/push-image/${imgSha1}?ext=png`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Sync-Pin': pin },
+      body: JSON.stringify({ base64: pngBytes.toString('base64'), ext: 'png' }),
+    });
+    assert.equal(pushImgRes.status, 200);
+
+    // Second diff must skip the already-uploaded SHA-1 image
+    const diff2Res = await fetch(`${lanUrl}/sync/diff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Sync-Pin': pin },
+      body: JSON.stringify({ platform: 'ios', articles: [], imageHashes: [imgSha1] }),
+    });
+    const diff2 = await diff2Res.json();
+    assert.deepEqual(diff2.needImageHashes, []);
+
+    const stopLan = await api('/api/read-history/lan-sync/stop', { method: 'POST' });
+    assert.equal(stopLan.status, 200);
+    assert.equal(stopLan.body.status.running, false);
+
+    // 5. Weekly Cold Archive ZIP + Staging cleanup (preserving Scheme B text!)
+    const weeksRes = await api('/api/read-history/cold/weeks');
+    assert.equal(weeksRes.status, 200);
+    assert.ok(weeksRes.body.items.some((w: { weekKey: string }) => w.weekKey === weekKey));
+
+    const archRes = await api(`/api/read-history/cold/weeks/${encodeURIComponent(weekKey)}/archive`, {
+      method: 'POST',
+      body: JSON.stringify({ cleanStagingAfter: true }),
+    });
+    assert.equal(archRes.status, 200);
+    assert.ok(archRes.body.articleCount >= 2);
+    assert.equal(archRes.body.imageCount, 1);
+
+    const dlZip = await fetch(`${baseUrl}/api/read-history/cold/weeks/${encodeURIComponent(weekKey)}/download`);
+    assert.equal(dlZip.status, 200);
+    const zipFiles = unzipSync(new Uint8Array(await dlZip.arrayBuffer()));
+    const zipNames = Object.keys(zipFiles);
+    assert.ok(zipNames.includes('index.html'));
+    assert.ok(zipNames.includes('SUMMARY.md'));
+    assert.ok(zipNames.includes('manifest.jsonl'));
+    assert.ok(zipNames.includes(`images/${imgSha1}.png`));
+    assert.ok(zipNames.some((n) => n.startsWith('articles/') && n.endsWith('.html')));
+
+    // After staging cleanup, Scheme B content MUST still be intact!
+    const contentAfterClean = await api(`/api/read-history/${encodeURIComponent(aid2)}/content`);
+    assert.equal(contentAfterClean.status, 200);
+    assert.ok(contentAfterClean.body.content.contentText.includes('来自 iPhone SE'));
+    assert.equal(contentAfterClean.body.coldHtml, null);
+
+    // 6. Single-item delete synchronously removes item from read_ids
+    const delSingle = await api(`/api/read-history/${encodeURIComponent(aid1)}`, { method: 'DELETE' });
+    assert.equal(delSingle.status, 200);
+    assert.equal(delSingle.body.ok, true);
+    const afterSingleDel = await api('/api/read-history');
+    assert.equal(afterSingleDel.body.ids.includes(aid1), false);
+    assert.equal(afterSingleDel.body.ids.includes(aid2), true);
+  });
 });

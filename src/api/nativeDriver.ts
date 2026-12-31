@@ -7,18 +7,25 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
-import { strToU8, zipSync, type Zippable } from 'fflate';
+import { strFromU8, strToU8, unzipSync, zipSync, type Zippable } from 'fflate';
 import type {
   ArticleDetail,
+  ColdImageMeta,
+  ColdStagingStats,
+  ColdWeekSummary,
   DownloadJob,
   FavoriteArticle,
   FavoriteFolder,
   FeedItem,
+  HistorySyncRecord,
   MediaSource,
   NewsGroup,
   OfflineArticleSummary,
   OfflineGroupSummary,
+  ReadHistoryContent,
+  ReadHistoryItem,
 } from '../types';
+import { extractPlainTextAndImages } from '../utils/historyText';
 import {
   nativeStorage,
   type NativeCustomRssItem,
@@ -168,20 +175,63 @@ function splitCsv(raw: string | null | undefined): string[] {
     .filter(Boolean);
 }
 
-async function sha1Hex(text: string): Promise<string> {
+async function sha1BytesHex(bytes: Uint8Array): Promise<string> {
   if (typeof crypto !== 'undefined' && crypto.subtle) {
-    const buf = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(text));
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const buf = await crypto.subtle.digest('SHA-1', copy.buffer);
     return Array.from(new Uint8Array(buf))
       .map((b) => b.toString(16).padStart(2, '0'))
       .join('');
   }
-  // Simple fallback hash
-  let h = 2166136261;
-  for (let i = 0; i < text.length; i++) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 16777619);
+  // Fallback deterministic 40-hex digest when SubtleCrypto is unavailable
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < bytes.length; i++) {
+    h1 ^= bytes[i];
+    h1 = Math.imul(h1, 16777619);
+    h2 ^= bytes[i] ^ (i & 0xff);
+    h2 = Math.imul(h2, 2246822519);
   }
-  return (h >>> 0).toString(16).padStart(8, '0');
+  return (
+    (h1 >>> 0).toString(16).padStart(8, '0') +
+    (h2 >>> 0).toString(16).padStart(8, '0') +
+    bytes.length.toString(16).padStart(8, '0')
+  ).padEnd(40, '0');
+}
+
+async function sha1Hex(text: string): Promise<string> {
+  return sha1BytesHex(new TextEncoder().encode(text));
+}
+
+async function downloadColdImageNative(url: string): Promise<ColdImageMeta | null> {
+  try {
+    const res = await CapacitorHttp.get({
+      url,
+      responseType: 'blob',
+      headers: {
+        'User-Agent': MOBILE_IMAGE_UA(),
+        Accept: 'image/*,*/*;q=0.8',
+      },
+      connectTimeout: 8000,
+      readTimeout: 8000,
+    });
+    if (res.status < 200 || res.status >= 300 || typeof res.data !== 'string') return null;
+    const rawB64 = (res.data.includes(',') ? res.data.split(',').pop() || '' : res.data).replace(/\s+/g, '');
+    const bytes = base64ToUint8(rawB64);
+    if (bytes.byteLength === 0 || bytes.byteLength > 8 * 1024 * 1024) return null;
+    const rawMime =
+      Object.entries(res.headers || {}).find(([k]) => k.toLowerCase() === 'content-type')?.[1] || 'image/jpeg';
+    const mime = String(rawMime).split(';')[0].trim() || 'image/jpeg';
+    const ext = guessExt(mime, url).replace(/^\./, '') || 'jpg';
+    const sha1 = await sha1BytesHex(bytes);
+    if (!(await nativeStorage.hasColdImage(sha1, ext))) {
+      await nativeStorage.writeColdImageBase64(sha1, ext, rawB64);
+    }
+    return { sha1, ext, originalUrl: url, bytes: bytes.byteLength };
+  } catch {
+    return null;
+  }
 }
 
 function normalizeUrl(raw: string, base?: string): string | null {
@@ -1212,17 +1262,389 @@ export const nativeDriver = {
     }
   },
 
-  // Read History
-  async getReadHistory() {
-    return { ok: true as const, ids: await nativeStorage.listReadIds() };
+  // Tiered Read History (Hot + Warm Scheme B + Cold Uncompressed Staging)
+  async getReadHistory(opts?: {
+    full?: boolean;
+    q?: string;
+    fulltext?: boolean;
+    sourceId?: string;
+    weekKey?: string;
+    monthKey?: string;
+  }): Promise<{ ok: true; ids: string[]; items?: ReadHistoryItem[] }> {
+    const wantFull = Boolean(opts?.full || opts?.q || opts?.sourceId || opts?.weekKey || opts?.monthKey);
+    const ids = await nativeStorage.listReadIds();
+    if (wantFull) {
+      const items = await nativeStorage.listReadHistory({
+        q: opts?.q,
+        fulltext: opts?.fulltext,
+        sourceId: opts?.sourceId,
+        weekKey: opts?.weekKey,
+        monthKey: opts?.monthKey,
+      });
+      return { ok: true as const, ids, items };
+    }
+    return { ok: true as const, ids };
   },
-  async markRead(payload: { articleId: string; title: string; source: string }) {
-    await nativeStorage.markRead(payload.articleId, payload.title, payload.source);
+  async markRead(payload: {
+    articleId: string;
+    title: string;
+    source: string;
+    sourceId?: string;
+    url?: string;
+    publishedAt?: string;
+  }) {
+    await nativeStorage.markRead(payload.articleId, payload.title, payload.source, {
+      sourceId: payload.sourceId,
+      url: payload.url,
+      publishedAt: payload.publishedAt,
+      device: Capacitor.getPlatform(),
+    });
+    return { ok: true as const };
+  },
+  async saveHistorySnapshot(payload: {
+    articleId: string;
+    title: string;
+    sourceId?: string;
+    source: string;
+    url?: string;
+    publishedAt?: string;
+    contentText?: string;
+    imageUrls?: string[];
+    charCount?: number;
+    rawHtml?: string;
+    saveColdImages?: boolean;
+  }) {
+    const extracted =
+      payload.rawHtml && (!payload.contentText || !payload.imageUrls)
+        ? extractPlainTextAndImages(payload.rawHtml, payload.url)
+        : null;
+    const contentText = payload.contentText || extracted?.contentText || '';
+    const imageUrls =
+      payload.imageUrls && payload.imageUrls.length > 0 ? payload.imageUrls : extracted?.imageUrls || [];
+    const charCount = payload.charCount || extracted?.charCount || contentText.replace(/\s+/g, '').length;
+    const wantImages = payload.saveColdImages !== false && imageUrls.length > 0;
+    const device = Capacitor.getPlatform();
+
+    // Persist Scheme B + raw HTML immediately
+    await nativeStorage.saveHistorySnapshot({
+      articleId: payload.articleId,
+      title: payload.title,
+      sourceId: payload.sourceId,
+      source: payload.source,
+      url: payload.url,
+      publishedAt: payload.publishedAt,
+      contentText,
+      imageUrls,
+      charCount,
+      coldHtml: payload.rawHtml || null,
+      coldPendingImages: imageUrls.length > 0 && !wantImages ? true : undefined,
+      device,
+    });
+
+    // Background uncompressed raw image download when Wi-Fi / user policy allows
+    if (wantImages) {
+      const normalized = Array.from(
+        new Set(imageUrls.map((u) => normalizeUrl(u, payload.url)).filter((u): u is string => Boolean(u)))
+      ).slice(0, 24);
+      if (normalized.length > 0) {
+        void (async () => {
+          try {
+            const downloaded: ColdImageMeta[] = [];
+            await runWithConcurrency(normalized, 3, async (imgUrl) => {
+              const meta = await downloadColdImageNative(imgUrl);
+              if (meta) downloaded.push(meta);
+            });
+            if (downloaded.length > 0) {
+              await nativeStorage.saveHistorySnapshot({
+                articleId: payload.articleId,
+                title: payload.title,
+                sourceId: payload.sourceId,
+                source: payload.source,
+                url: payload.url,
+                publishedAt: payload.publishedAt,
+                contentText,
+                imageUrls,
+                charCount,
+                coldImages: downloaded,
+                coldPendingImages: false,
+                device,
+              });
+            }
+          } catch {
+            // Non-fatal
+          }
+        })();
+      }
+    }
+    return { ok: true as const };
+  },
+  async getHistoryContent(articleId: string): Promise<{
+    ok: true;
+    item: ReadHistoryItem | null;
+    content: ReadHistoryContent | null;
+    coldHtml: string | null;
+  }> {
+    const res = await nativeStorage.getHistoryContent(articleId);
+    return { ok: true as const, ...res };
+  },
+  async deleteReadHistoryItem(articleId: string) {
+    await nativeStorage.deleteReadHistoryItem(articleId);
     return { ok: true as const };
   },
   async clearReadHistory() {
     await nativeStorage.clearReadHistory();
     return { ok: true as const };
+  },
+  async getColdStagingStats(): Promise<{ ok: true; stats: ColdStagingStats }> {
+    return { ok: true as const, stats: await nativeStorage.getColdStagingStats() };
+  },
+  async clearColdStaging(articleIds?: string[]) {
+    const res = await nativeStorage.clearColdStaging(articleIds);
+    return { ok: true as const, ...res };
+  },
+  async listColdWeeks(): Promise<{ ok: true; items: ColdWeekSummary[] }> {
+    return { ok: true as const, items: await nativeStorage.listColdWeeks() };
+  },
+  async exportHistoryJsonlFile(opts?: { weekKey?: string; monthKey?: string; year?: string }): Promise<string> {
+    const records = await nativeStorage.exportHistorySyncRecords({
+      ...opts,
+      includeContent: true,
+      includeColdHtml: false,
+    });
+    const text = records.map((r) => JSON.stringify(r)).join('\n') + (records.length ? '\n' : '');
+    const stamp = opts?.weekKey || opts?.monthKey || opts?.year || new Date().toISOString().slice(0, 10);
+    const filename = `rss-history-${stamp}.jsonl`;
+    const written = await Filesystem.writeFile({
+      path: filename,
+      data: text,
+      directory: Directory.Cache,
+      encoding: Encoding.UTF8,
+    });
+    await shareLocalFile({
+      uri: written.uri,
+      title: filename,
+      text: `浏览历史归档 (${records.length} 篇纯文本)`,
+      dialogTitle: '保存或分享浏览历史 JSONL',
+    });
+    return filename;
+  },
+  async importHistoryJsonl(text: string, mode: 'merge' | 'replace' = 'merge') {
+    const trimmed = (text || '').trim();
+    const records: HistorySyncRecord[] = [];
+    if (trimmed.startsWith('[')) {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) if (item?.articleId) records.push(item as HistorySyncRecord);
+      }
+    } else {
+      for (const line of trimmed.split(/\r?\n/)) {
+        const l = line.trim();
+        if (!l) continue;
+        try {
+          const item = JSON.parse(l) as HistorySyncRecord;
+          if (item?.articleId) records.push(item);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const res = await nativeStorage.mergeHistorySyncRecords(records, mode);
+    return { ok: true as const, ...res, mode };
+  },
+  async exportColdBundleFile(weekKey?: string): Promise<string> {
+    const records = await nativeStorage.exportHistorySyncRecords({
+      weekKey,
+      includeContent: true,
+      includeColdHtml: true,
+    });
+    const entries: Zippable = {};
+    const addedImages = new Set<string>();
+    const lines: string[] = [];
+
+    for (const rec of records) {
+      const { coldHtml, ...meta } = rec;
+      lines.push(JSON.stringify(meta));
+      if (coldHtml) {
+        const hash = await sha1Hex(rec.articleId);
+        entries[`articles/${hash}.html`] = [strToU8(coldHtml), { level: 0 }];
+      }
+      for (const img of rec.coldImages || []) {
+        const key = `images/${img.sha1}.${img.ext}`;
+        if (!addedImages.has(key)) {
+          const b64 = await nativeStorage.readColdImageBase64(img.sha1, img.ext);
+          if (b64) {
+            entries[key] = [base64ToUint8(b64), { level: 0 }];
+            addedImages.add(key);
+          }
+        }
+      }
+    }
+    entries['records.jsonl'] = [strToU8(lines.join('\n') + (lines.length ? '\n' : '')), { level: 0 }];
+    // STORE (level: 0) avoids CPU spike & memory overhead on iOS/Android
+    const packed = zipSync(entries, { level: 0 });
+    const stamp = weekKey || new Date().toISOString().slice(0, 10);
+    const filename = `rss-cold-bundle-${stamp}.rsbak`;
+    const written = await Filesystem.writeFile({
+      path: filename,
+      data: uint8ToBase64(packed),
+      directory: Directory.Cache,
+    });
+    await shareLocalFile({
+      uri: written.uri,
+      title: filename,
+      text: `未压缩图文归档包 (${records.length} 篇, ${addedImages.size} 图)`,
+      dialogTitle: '发送未压缩冷归档包 (.rsbak) 至电脑',
+    });
+    return filename;
+  },
+  async importColdBundleFile(file: File, mode: 'merge' | 'replace' = 'merge') {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    const files = unzipSync(buf);
+    let importedImages = 0;
+    const htmlByHash = new Map<string, string>();
+    for (const [name, data] of Object.entries(files)) {
+      if (name.startsWith('images/') && data.byteLength > 0) {
+        const base = name.split('/').pop() || '';
+        const dot = base.lastIndexOf('.');
+        if (dot > 0) {
+          const sha1 = base.slice(0, dot);
+          const ext = base.slice(dot + 1);
+          await nativeStorage.writeColdImageBase64(sha1, ext, uint8ToBase64(data));
+          importedImages++;
+        }
+      } else if (name.startsWith('articles/') && name.endsWith('.html')) {
+        const base = name.split('/').pop() || '';
+        htmlByHash.set(base.replace(/\.html$/i, ''), strFromU8(data));
+      }
+    }
+    const raw = files['records.jsonl'] ? strFromU8(files['records.jsonl']) : '';
+    const records: HistorySyncRecord[] = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t) continue;
+      try {
+        const rec = JSON.parse(t) as HistorySyncRecord;
+        if (rec.articleId) {
+          const h = htmlByHash.get(await sha1Hex(String(rec.articleId)));
+          if (h) rec.coldHtml = h;
+          records.push(rec);
+        }
+      } catch {
+        // skip
+      }
+    }
+    const res = await nativeStorage.mergeHistorySyncRecords(records, mode);
+    return { ok: true as const, ...res, importedImages, mode };
+  },
+  async syncToLanPc(opts: {
+    baseUrl: string;
+    pin: string;
+    onProgress?: (msg: string, pct: number) => void;
+  }): Promise<{
+    uploadedArticles: number;
+    uploadedImages: number;
+    downloadedFromPc: number;
+    syncedArticleIds: string[];
+  }> {
+    const cleanBase = opts.baseUrl.trim().replace(/\/+$/, '');
+    const pin = opts.pin.trim();
+    const platform = Capacitor.getPlatform();
+    const headers = { 'Content-Type': 'application/json', 'X-Sync-Pin': pin };
+
+    const postJson = async <T>(pathSuffix: string, payload: unknown, timeoutMs = 20000): Promise<T> => {
+      const res = await CapacitorHttp.post({
+        url: `${cleanBase}${pathSuffix}`,
+        headers,
+        data: payload,
+        connectTimeout: 8000,
+        readTimeout: timeoutMs,
+      });
+      const parsed = typeof res.data === 'string' ? JSON.parse(res.data || '{}') : res.data || {};
+      if (res.status < 200 || res.status >= 300 || parsed?.ok === false) {
+        throw new Error(parsed?.error || `同步请求失败 (HTTP ${res.status})`);
+      }
+      return parsed as T;
+    };
+
+    opts.onProgress?.('正在连接电脑并比对差异…', 5);
+    const allRaw = await nativeStorage.listAllRawReadHistory();
+    const imgMetaMap = new Map<string, ColdImageMeta>();
+    for (const r of allRaw) {
+      for (const img of r.coldImages || []) {
+        if (img.sha1 && !imgMetaMap.has(img.sha1)) imgMetaMap.set(img.sha1, img);
+      }
+    }
+
+    const diff = await postJson<{
+      ok: true;
+      needArticleIds: string[];
+      needImageHashes: string[];
+      pcRecords: HistorySyncRecord[];
+    }>('/sync/diff', {
+      platform,
+      articles: allRaw.map((r) => ({
+        articleId: r.articleId,
+        lastReadAt: r.lastReadAt,
+        hasContent: r.hasContent,
+        hasColdHtml: r.hasColdHtml,
+      })),
+      imageHashes: Array.from(imgMetaMap.keys()),
+    });
+
+    const needArticleSet = new Set(diff.needArticleIds || []);
+    let uploadedArticles = 0;
+    let uploadedImages = 0;
+
+    if (needArticleSet.size > 0) {
+      opts.onProgress?.(`正在上传 ${needArticleSet.size} 篇新增历史与全文…`, 18);
+      const allExport = await nativeStorage.exportHistorySyncRecords({
+        includeContent: true,
+        includeColdHtml: true,
+      });
+      const toSend = allExport.filter((r) => needArticleSet.has(r.articleId));
+      const chunkSize = 20;
+      for (let i = 0; i < toSend.length; i += chunkSize) {
+        const chunk = toSend.slice(i, i + chunkSize);
+        await postJson('/sync/push-records', { platform, records: chunk }, 30000);
+        uploadedArticles += chunk.length;
+        const pct = 18 + Math.round((uploadedArticles / Math.max(1, toSend.length)) * 32);
+        opts.onProgress?.(`已上传文字记录 ${uploadedArticles}/${toSend.length}`, pct);
+      }
+    }
+
+    const needImgs = (diff.needImageHashes || []).filter((h) => imgMetaMap.has(h));
+    if (needImgs.length > 0) {
+      for (let i = 0; i < needImgs.length; i++) {
+        const sha1 = needImgs[i];
+        const meta = imgMetaMap.get(sha1)!;
+        const b64 = await nativeStorage.readColdImageBase64(meta.sha1, meta.ext);
+        if (b64) {
+          await postJson(`/sync/push-image/${encodeURIComponent(sha1)}?ext=${encodeURIComponent(meta.ext)}`, {
+            base64: b64,
+            ext: meta.ext,
+          });
+          uploadedImages++;
+        }
+        const pct = 50 + Math.round(((i + 1) / needImgs.length) * 35);
+        opts.onProgress?.(`正在直传图片 ${i + 1}/${needImgs.length}`, pct);
+      }
+    }
+
+    let downloadedFromPc = 0;
+    if (Array.isArray(diff.pcRecords) && diff.pcRecords.length > 0) {
+      opts.onProgress?.(`正在双向合并电脑端 ${diff.pcRecords.length} 条记录…`, 90);
+      const merged = await nativeStorage.mergeHistorySyncRecords(diff.pcRecords, 'merge');
+      downloadedFromPc = merged.mergedCount;
+    }
+
+    await postJson('/sync/complete', { platform });
+    opts.onProgress?.('同步完成', 100);
+    return {
+      uploadedArticles,
+      uploadedImages,
+      downloadedFromPc,
+      syncedArticleIds: allRaw.filter((r) => r.hasColdHtml || (r.coldImages && r.coldImages.length > 0)).map((r) => r.articleId),
+    };
   },
 
   // Favorites

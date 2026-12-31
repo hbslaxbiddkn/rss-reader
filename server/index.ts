@@ -6,6 +6,7 @@ import { AppDatabase } from './db.js';
 import { YinRssClient } from './yinrssClient.js';
 import { DownloadManager } from './downloadManager.js';
 import { GroupExporter } from './exporter.js';
+import { HistoryColdService } from './historyCold.js';
 import { createApiRouter } from './routes.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -26,15 +27,18 @@ export function createApp(options: ServerOptions = {}): {
   client: YinRssClient;
   downloads: DownloadManager;
   exporter: GroupExporter;
+  historyCold: HistoryColdService;
 } {
   const port = options.port ?? Number(process.env.PORT || 3456);
   const db = new AppDatabase(options.dataDir);
   const client = new YinRssClient(db, options.apiBaseUrl);
   const downloads = new DownloadManager(db, client);
   const exporter = new GroupExporter(db, client);
+  const historyCold = new HistoryColdService(db, client);
 
   const app = express();
-  app.use(express.json({ limit: '25mb' }));
+  app.use(express.json({ limit: '60mb' }));
+  app.use(express.raw({ type: 'application/octet-stream', limit: '512mb' }));
 
   app.use(
     '/offline-media',
@@ -44,7 +48,7 @@ export function createApp(options: ServerOptions = {}): {
     })
   );
 
-  app.use('/api', createApiRouter({ db, client, downloads, exporter, port }));
+  app.use('/api', createApiRouter({ db, client, downloads, exporter, historyCold, port }));
 
   const staticDir = options.staticDir ?? path.join(ROOT_DIR, 'dist');
   if (fs.existsSync(staticDir)) {
@@ -54,7 +58,7 @@ export function createApp(options: ServerOptions = {}): {
     });
   }
 
-  return { app, db, client, downloads, exporter };
+  return { app, db, client, downloads, exporter, historyCold };
 }
 
 export function startServer(options: ServerOptions = {}) {

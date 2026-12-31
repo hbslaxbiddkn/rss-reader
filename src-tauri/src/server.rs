@@ -1,10 +1,11 @@
 use crate::db::AppDatabase;
 use crate::downloader::{is_safe_public_http_url, DownloadManager, SaveFavoriteRequest};
 use crate::exporter::GroupExporter;
+use crate::history_cold::{decode_base64, HistoryColdService};
 use crate::models::*;
 use crate::yinrss::{build_http_client, YinRssClient};
-use axum::body::Body;
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -32,6 +33,7 @@ pub struct AppState {
     pub client: Arc<YinRssClient>,
     pub downloads: Arc<DownloadManager>,
     pub exporter: Arc<GroupExporter>,
+    pub history_cold: Arc<HistoryColdService>,
     pub media_http: Client,
     pub port: u16,
 }
@@ -58,6 +60,23 @@ pub fn build_router(state: AppState) -> Router {
         .route("/image-proxy", get(image_proxy))
         .route("/media-proxy", get(media_proxy))
         .route("/read-history", get(get_read_history).post(mark_read).delete(clear_read_history))
+        .route("/read-history/snapshot", post(save_history_snapshot))
+        .route("/read-history/export/jsonl", get(export_history_jsonl))
+        .route("/read-history/import/jsonl", post(import_history_jsonl))
+        .route("/read-history/export/cold-bundle", get(export_cold_bundle))
+        .route("/read-history/import/cold-bundle", post(import_cold_bundle))
+        .route("/read-history/cold/stats", get(get_cold_staging_stats))
+        .route("/read-history/cold/weeks", get(list_cold_weeks))
+        .route("/read-history/cold/weeks/{week_key}/backfill", post(backfill_cold_week))
+        .route("/read-history/cold/weeks/{week_key}/archive", post(archive_cold_week))
+        .route("/read-history/cold/weeks/{week_key}/download", get(download_cold_week))
+        .route("/read-history/cold/weeks/{week_key}/staging", delete(clean_cold_week_staging))
+        .route("/read-history/cold/open-dir", post(open_cold_archive_dir))
+        .route("/read-history/lan-sync/status", get(get_lan_sync_status))
+        .route("/read-history/lan-sync/start", post(start_lan_sync))
+        .route("/read-history/lan-sync/stop", post(stop_lan_sync))
+        .route("/read-history/{article_id}/content", get(get_history_content))
+        .route("/read-history/{article_id}", delete(delete_read_history_item))
         .route("/favorites/folders", get(list_fav_folders).post(create_fav_folder))
         .route("/favorites/folders/{id}", put(update_fav_folder).delete(delete_fav_folder))
         .route("/favorites/folders/{id}/export", get(export_fav_folder))
@@ -76,7 +95,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/downloads/jobs/{job_id}", get(get_download_job))
         .route("/downloads/jobs/{job_id}/cancel", post(cancel_download_job))
         .route("/backup/export", get(export_backup))
-        .route("/backup/import", post(import_backup));
+        .route("/backup/import", post(import_backup))
+        .layer(DefaultBodyLimit::max(512 * 1024 * 1024));
 
     Router::new()
         .nest("/api", api)
@@ -90,12 +110,14 @@ pub fn create_state(db: Arc<AppDatabase>, port: u16) -> AppState {
     let client = Arc::new(YinRssClient::new(db.clone()));
     let downloads = Arc::new(DownloadManager::new(db.clone(), client.clone()));
     let exporter = Arc::new(GroupExporter::new(db.clone(), client.clone()));
+    let history_cold = Arc::new(HistoryColdService::new(db.clone(), client.clone()));
     let media_http = build_http_client(300);
     AppState {
         db,
         client,
         downloads,
         exporter,
+        history_cold,
         media_http,
         port,
     }
@@ -668,9 +690,29 @@ async fn media_proxy(
     (status, out_headers, body).into_response()
 }
 
-// ---------- Read History ----------
-async fn get_read_history(State(st): State<AppState>) -> impl IntoResponse {
-    Json(json!({ "ok": true, "ids": st.db.list_read_ids() }))
+// ---------- Tiered Read History, LAN Sync & Weekly Cold Archive ----------
+async fn get_read_history(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let query = q.get("q").map(|s| s.as_str());
+    let fulltext = q.get("fulltext").map(|s| s == "1" || s == "true").unwrap_or(false);
+    let source_id = q.get("sourceId").map(|s| s.as_str());
+    let week_key = q.get("weekKey").map(|s| s.as_str());
+    let month_key = q.get("monthKey").map(|s| s.as_str());
+    let want_full = q.get("full").map(|s| s == "1").unwrap_or(false)
+        || query.is_some()
+        || source_id.is_some()
+        || week_key.is_some()
+        || month_key.is_some();
+    let ids = st.db.list_read_ids();
+    if want_full {
+        let items = st
+            .db
+            .list_read_history(query, fulltext, source_id, week_key, month_key);
+        return Json(json!({ "ok": true, "ids": ids, "items": items }));
+    }
+    Json(json!({ "ok": true, "ids": ids }))
 }
 
 async fn mark_read(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
@@ -680,13 +722,301 @@ async fn mark_read(State(st): State<AppState>, Json(body): Json<Value>) -> Respo
     }
     let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("");
     let source = body.get("source").and_then(|v| v.as_str()).unwrap_or("");
-    st.db.mark_read(article_id, title, source);
+    let source_id = body.get("sourceId").and_then(|v| v.as_str()).unwrap_or("");
+    let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let published_at = body.get("publishedAt").and_then(|v| v.as_str()).unwrap_or("");
+    let device = body.get("device").and_then(|v| v.as_str()).unwrap_or("desktop");
+    st.db
+        .mark_read_full(article_id, title, source, source_id, url, published_at, device);
     Json(json!({ "ok": true })).into_response()
+}
+
+async fn save_history_snapshot(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+    let article_id = body.get("articleId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if article_id.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "缺少 articleId");
+    }
+    let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let source_id = body.get("sourceId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let source = body.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let published_at = body.get("publishedAt").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let content_text = body.get("contentText").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let image_urls: Vec<String> = body
+        .get("imageUrls")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let char_count = body.get("charCount").and_then(|v| v.as_i64()).unwrap_or(0);
+    let raw_html = body.get("rawHtml").and_then(|v| v.as_str()).map(str::to_string);
+    let save_cold_images = body.get("saveColdImages").and_then(|v| v.as_bool()).unwrap_or(true);
+    let device = body.get("device").and_then(|v| v.as_str()).unwrap_or("desktop").to_string();
+
+    st.history_cold.save_snapshot_with_cold(
+        article_id,
+        title,
+        source_id,
+        source,
+        url,
+        published_at,
+        content_text,
+        image_urls,
+        char_count,
+        raw_html,
+        save_cold_images,
+        device,
+    );
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn get_history_content(
+    State(st): State<AppState>,
+    AxumPath(article_id): AxumPath<String>,
+) -> impl IntoResponse {
+    let data = st.db.get_history_content(&article_id);
+    Json(json!({
+        "ok": true,
+        "item": data.item,
+        "content": data.content,
+        "coldHtml": data.cold_html,
+        "coldImages": data.cold_images
+    }))
+}
+
+async fn delete_read_history_item(
+    State(st): State<AppState>,
+    AxumPath(article_id): AxumPath<String>,
+) -> impl IntoResponse {
+    Json(json!({ "ok": st.db.delete_read_history_item(&article_id) }))
 }
 
 async fn clear_read_history(State(st): State<AppState>) -> impl IntoResponse {
     st.db.clear_read_history();
     Json(json!({ "ok": true }))
+}
+
+async fn export_history_jsonl(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let week_key = q.get("weekKey").map(|s| s.as_str());
+    let month_key = q.get("monthKey").map(|s| s.as_str());
+    let year = q.get("year").map(|s| s.as_str());
+    let records = st
+        .db
+        .export_history_sync_records(week_key, month_key, year, true, false);
+    let mut out = String::new();
+    for r in &records {
+        if let Ok(line) = serde_json::to_string(r) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    let stamp = week_key
+        .or(month_key)
+        .or(year)
+        .map(str::to_string)
+        .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+    let filename = format!("rss-history-{}.jsonl", stamp);
+    let encoded = utf8_percent_encode(&filename, NON_ALPHANUMERIC).to_string();
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename*=UTF-8''{}", encoded)),
+        ],
+        out,
+    )
+        .into_response()
+}
+
+async fn import_history_jsonl(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let mode_str = body.get("mode").and_then(|v| v.as_str()).unwrap_or("merge");
+    let replace = mode_str == "replace";
+    let trimmed = text.trim();
+    let mut records: Vec<HistorySyncRecord> = Vec::new();
+    if trimmed.starts_with('[') {
+        match serde_json::from_str::<Vec<HistorySyncRecord>>(trimmed) {
+            Ok(arr) => records = arr,
+            Err(_) => return json_err(StatusCode::BAD_REQUEST, "JSON 格式解析失败"),
+        }
+    } else {
+        for line in trimmed.lines() {
+            let l = line.trim();
+            if l.is_empty() {
+                continue;
+            }
+            if let Ok(rec) = serde_json::from_str::<HistorySyncRecord>(l) {
+                if !rec.article_id.is_empty() {
+                    records.push(rec);
+                }
+            }
+        }
+    }
+    let (merged_count, content_count) = st.db.merge_history_sync_records(&records, replace);
+    Json(json!({ "ok": true, "mergedCount": merged_count, "contentCount": content_count, "mode": mode_str }))
+        .into_response()
+}
+
+async fn export_cold_bundle(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let week_key = q.get("weekKey").map(|s| s.as_str());
+    match st.history_cold.export_cold_bundle(week_key) {
+        Ok((filename, bytes)) => {
+            let encoded = utf8_percent_encode(&filename, NON_ALPHANUMERIC).to_string();
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                    (header::CONTENT_DISPOSITION, format!("attachment; filename*=UTF-8''{}", encoded)),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn import_cold_bundle(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let mut mode_str = q.get("mode").cloned().unwrap_or_else(|| "merge".into());
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let raw_bytes: Vec<u8> = if ct.contains("application/json") {
+        let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+            return json_err(StatusCode::BAD_REQUEST, "JSON 格式无效");
+        };
+        if let Some(m) = v.get("mode").and_then(|x| x.as_str()) {
+            mode_str = m.to_string();
+        }
+        let Some(b64) = v.get("base64").and_then(|x| x.as_str()) else {
+            return json_err(StatusCode::BAD_REQUEST, "缺少归档包内容");
+        };
+        match decode_base64(b64) {
+            Some(b) => b,
+            None => return json_err(StatusCode::BAD_REQUEST, "base64 解码失败"),
+        }
+    } else {
+        body.to_vec()
+    };
+    if raw_bytes.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "归档包内容为空");
+    }
+    match st.history_cold.import_cold_bundle(&raw_bytes, mode_str == "replace") {
+        Ok((merged_count, content_count, imported_images)) => Json(json!({
+            "ok": true,
+            "mergedCount": merged_count,
+            "contentCount": content_count,
+            "importedImages": imported_images,
+            "mode": mode_str
+        }))
+        .into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn get_cold_staging_stats(State(st): State<AppState>) -> impl IntoResponse {
+    Json(json!({ "ok": true, "stats": st.db.get_cold_staging_stats() }))
+}
+
+async fn list_cold_weeks(State(st): State<AppState>) -> impl IntoResponse {
+    Json(json!({
+        "ok": true,
+        "items": st.db.list_cold_weeks(),
+        "archiveDir": st.db.cold_archives_dir.to_string_lossy()
+    }))
+}
+
+async fn backfill_cold_week(
+    State(st): State<AppState>,
+    AxumPath(week_key): AxumPath<String>,
+) -> impl IntoResponse {
+    let (processed_articles, downloaded_images, failed_images) =
+        st.history_cold.backfill_week_images(&week_key).await;
+    Json(json!({
+        "ok": true,
+        "weekKey": week_key,
+        "processedArticles": processed_articles,
+        "downloadedImages": downloaded_images,
+        "failedImages": failed_images
+    }))
+}
+
+async fn archive_cold_week(
+    State(st): State<AppState>,
+    AxumPath(week_key): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let exclude: Vec<String> = body
+        .get("excludeArticleIds")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let clean_after = body
+        .get("cleanStagingAfter")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    match st.history_cold.archive_cold_week(&week_key, &exclude, clean_after) {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn download_cold_week(
+    State(st): State<AppState>,
+    AxumPath(week_key): AxumPath<String>,
+) -> Response {
+    let Some((filename, path_str, _)) = st.db.get_cold_archive_record(&week_key) else {
+        return json_err(StatusCode::NOT_FOUND, "尚未生成该周的冷归档文件");
+    };
+    match tokio::fs::read(&path_str).await {
+        Ok(bytes) => zip_response(&filename, bytes),
+        Err(_) => json_err(StatusCode::NOT_FOUND, "冷归档文件不存在"),
+    }
+}
+
+async fn clean_cold_week_staging(
+    State(st): State<AppState>,
+    AxumPath(week_key): AxumPath<String>,
+) -> impl IntoResponse {
+    let (freed_bytes, cleared_articles) = st.db.clean_week_cold_staging(&week_key);
+    Json(json!({
+        "ok": true,
+        "weekKey": week_key,
+        "freedBytes": freed_bytes,
+        "clearedArticles": cleared_articles
+    }))
+}
+
+async fn open_cold_archive_dir(State(st): State<AppState>) -> impl IntoResponse {
+    let _ = open::that(&st.db.cold_archives_dir);
+    Json(json!({ "ok": true, "path": st.db.cold_archives_dir.to_string_lossy() }))
+}
+
+async fn get_lan_sync_status(State(st): State<AppState>) -> impl IntoResponse {
+    Json(json!({ "ok": true, "status": st.history_cold.get_lan_sync_status() }))
+}
+
+async fn start_lan_sync(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+    let port = body.get("port").and_then(|v| v.as_u64()).unwrap_or(13457) as u16;
+    match st.history_cold.start_lan_sync(port).await {
+        Ok(status) => Json(json!({ "ok": true, "status": status })).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn stop_lan_sync(State(st): State<AppState>) -> impl IntoResponse {
+    Json(json!({ "ok": true, "status": st.history_cold.stop_lan_sync() }))
 }
 
 // ---------- Favorites ----------

@@ -1,7 +1,9 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Bookmark,
+  Calendar,
   ChevronRight,
+  Clock,
   Compass,
   Folder,
   FolderPlus,
@@ -13,7 +15,8 @@ import {
   Settings,
   Trash2,
 } from 'lucide-react';
-import type { ActiveTab, MediaSource, NewsGroup } from '../types';
+import type { ActiveTab, HistoryFilter, MediaSource, NewsGroup, ReadHistoryItem } from '../types';
+import { getIsoWeekKey, getLocalMonthKey, getWeekDateRangeLabel } from '../utils/historyText';
 import { MediaLogo } from './MediaLogo';
 
 const DEFAULT_GROUPS_EXPANDED_KEY = 'rss_sidebar_default_groups_expanded';
@@ -38,6 +41,9 @@ interface SidebarProps {
   onEditGroup: (group: NewsGroup) => void;
   onOpenSettings: () => void;
   favoriteCount: number;
+  historyItems?: ReadHistoryItem[];
+  historyFilter?: HistoryFilter;
+  onSelectHistoryFilter?: (filter: HistoryFilter) => void;
   metadataLoading?: boolean;
   metadataError?: string | null;
   onRetryMetadata?: () => void;
@@ -62,10 +68,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onEditGroup,
   onOpenSettings,
   favoriteCount,
+  historyItems = [],
+  historyFilter = { kind: 'all' },
+  onSelectHistoryFilter,
   metadataLoading = false,
   metadataError = null,
   onRetryMetadata,
 }) => {
+  const [historyTimeExpanded, setHistoryTimeExpanded] = useState(true);
+  const [historyOfficialExpanded, setHistoryOfficialExpanded] = useState(false);
+  const [historyMediaExpanded, setHistoryMediaExpanded] = useState(true);
   const [defaultGroupsExpanded, setDefaultGroupsExpanded] = useState<boolean>(() => {
     try {
       return localStorage.getItem(DEFAULT_GROUPS_EXPANDED_KEY) === '1';
@@ -116,6 +128,58 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const isAllActive =
     Boolean(allGroup) && activeTab === 'feed' && !adHocSourceId && selectedGroupId === allGroup?.id;
+
+  // Contextual counts for History filter sidebar
+  const historyMeta = useMemo(() => {
+    if (activeTab !== 'history') return null;
+    const sourceById = new Map(sources.map((s) => [s.id, s]));
+    const sourceCounts = new Map<string, { sourceId: string; name: string; count: number; sourceObj?: MediaSource }>();
+    const weekCounts = new Map<string, number>();
+    const monthCounts = new Map<string, number>();
+
+    for (const it of historyItems) {
+      const sid = it.sourceId || `name:${it.source}`;
+      const cur = sourceCounts.get(sid);
+      if (cur) cur.count++;
+      else {
+        sourceCounts.set(sid, {
+          sourceId: it.sourceId,
+          name: it.source || '未知媒体',
+          count: 1,
+          sourceObj: it.sourceId ? sourceById.get(it.sourceId) : undefined,
+        });
+      }
+      const wk = it.weekKey || getIsoWeekKey(it.lastReadAt);
+      if (wk) weekCounts.set(wk, (weekCounts.get(wk) || 0) + 1);
+      const mk = getLocalMonthKey(it.lastReadAt);
+      if (mk) monthCounts.set(mk, (monthCounts.get(mk) || 0) + 1);
+    }
+
+    const countGroupMatches = (g: NewsGroup) => {
+      const mSet = new Set(g.mediaIds);
+      let cnt = 0;
+      for (const it of historyItems) {
+        if (mSet.size > 0 && it.sourceId && mSet.has(it.sourceId)) {
+          cnt++;
+        } else if (g.keywords.length > 0 && g.keywords.some((k) => it.title.toLowerCase().includes(k.toLowerCase()))) {
+          cnt++;
+        }
+      }
+      return cnt;
+    };
+
+    const customWithCounts = customGroups.map((g) => ({ group: g, count: countGroupMatches(g) }));
+    const officialWithCounts = officialGroups.map((g) => ({ group: g, count: countGroupMatches(g) }));
+    const sortedSources = Array.from(sourceCounts.values()).sort((a, b) => b.count - a.count);
+    const weeks = Array.from(weekCounts.entries())
+      .sort(([a], [b]) => b.localeCompare(a))
+      .slice(0, 6);
+    const months = Array.from(monthCounts.entries())
+      .sort(([a], [b]) => b.localeCompare(a))
+      .slice(0, 6);
+
+    return { customWithCounts, officialWithCounts, sortedSources, weeks, months };
+  }, [activeTab, historyItems, sources, customGroups, officialGroups]);
 
   return (
     <>
@@ -168,8 +232,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onClose();
             }}
           >
-            <Newspaper size={15} />
+            <Newspaper size={14} />
             <span>新闻</span>
+          </button>
+          <button
+            type="button"
+            className={`nav-pill ${activeTab === 'history' ? 'active' : ''}`}
+            onClick={() => {
+              onSelectTab('history');
+              onClose();
+            }}
+          >
+            <Clock size={14} />
+            <span>历史</span>
           </button>
           <button
             type="button"
@@ -179,7 +254,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onClose();
             }}
           >
-            <Bookmark size={15} />
+            <Bookmark size={14} />
             <span>收藏</span>
             {favoriteCount > 0 && <span className="badge-count">{favoriteCount}</span>}
           </button>
@@ -191,12 +266,208 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onClose();
             }}
           >
-            <Settings size={15} />
+            <Settings size={14} />
             <span>设置</span>
           </button>
         </nav>
 
         <div className="sidebar-scroll">
+          {activeTab === 'history' && historyMeta ? (
+            <>
+              <div className="sidebar-section">
+                <div className="sidebar-history-caption">筛选浏览历史</div>
+                <button
+                  type="button"
+                  className={`group-row ${historyFilter.kind === 'all' ? 'active' : ''}`}
+                  onClick={() => {
+                    onSelectHistoryFilter?.({ kind: 'all' });
+                    onClose();
+                  }}
+                >
+                  <Clock size={16} color={historyFilter.kind === 'all' ? 'var(--text-primary)' : 'var(--text-secondary)'} />
+                  <span className="group-row-name">全部历史</span>
+                  <span className="sidebar-entry-count">{historyItems.length}</span>
+                </button>
+
+                {historyMeta.customWithCounts.map(({ group: g, count }) => {
+                  const isAct = historyFilter.kind === 'group' && historyFilter.groupId === g.id;
+                  return (
+                    <button
+                      key={g.id}
+                      type="button"
+                      className={`group-row ${isAct ? 'active' : ''}`}
+                      onClick={() => {
+                        onSelectHistoryFilter?.({ kind: 'group', groupId: g.id, label: g.name });
+                        onClose();
+                      }}
+                    >
+                      <Folder size={16} color={isAct ? 'var(--text-primary)' : 'var(--text-secondary)'} />
+                      <span className="group-row-name">{g.name}</span>
+                      <span className="sidebar-entry-count">{count}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {(historyMeta.weeks.length > 0 || historyMeta.months.length > 0) && (
+                <div className="sidebar-section">
+                  <button
+                    type="button"
+                    className={`sidebar-entry-btn ${historyTimeExpanded ? 'expanded' : ''}`}
+                    onClick={() => setHistoryTimeExpanded((v) => !v)}
+                  >
+                    <Calendar size={16} color="var(--text-secondary)" />
+                    <span style={{ flex: 1, textAlign: 'left' }}>按时间</span>
+                    <ChevronRight
+                      size={15}
+                      color="var(--text-muted)"
+                      className={`sidebar-chevron ${historyTimeExpanded ? 'expanded' : ''}`}
+                    />
+                  </button>
+                  {historyTimeExpanded && (
+                    <div className="sidebar-collapsible-list">
+                      {historyMeta.weeks.map(([wk, cnt]) => {
+                        const isAct = historyFilter.kind === 'week' && historyFilter.weekKey === wk;
+                        const label = `${wk} (${getWeekDateRangeLabel(wk)})`;
+                        return (
+                          <button
+                            key={wk}
+                            type="button"
+                            className={`group-row sidebar-nested-row ${isAct ? 'active' : ''}`}
+                            onClick={() => {
+                              onSelectHistoryFilter?.({ kind: 'week', weekKey: wk, label: wk });
+                              onClose();
+                            }}
+                          >
+                            <span className="group-row-name">{label}</span>
+                            <span className="sidebar-entry-count">{cnt}</span>
+                          </button>
+                        );
+                      })}
+                      {historyMeta.months.map(([mk, cnt]) => {
+                        const isAct = historyFilter.kind === 'month' && historyFilter.monthKey === mk;
+                        return (
+                          <button
+                            key={mk}
+                            type="button"
+                            className={`group-row sidebar-nested-row ${isAct ? 'active' : ''}`}
+                            onClick={() => {
+                              onSelectHistoryFilter?.({ kind: 'month', monthKey: mk, label: mk });
+                              onClose();
+                            }}
+                          >
+                            <span className="group-row-name">{mk} 月</span>
+                            <span className="sidebar-entry-count">{cnt}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {historyMeta.officialWithCounts.length > 0 && (
+                <div className="sidebar-section">
+                  <button
+                    type="button"
+                    className={`sidebar-entry-btn ${historyOfficialExpanded ? 'expanded' : ''}`}
+                    onClick={() => setHistoryOfficialExpanded((v) => !v)}
+                  >
+                    <Compass size={16} color="var(--text-secondary)" />
+                    <span style={{ flex: 1, textAlign: 'left' }}>默认分组</span>
+                    <span className="sidebar-entry-count">{historyMeta.officialWithCounts.length}</span>
+                    <ChevronRight
+                      size={15}
+                      color="var(--text-muted)"
+                      className={`sidebar-chevron ${historyOfficialExpanded ? 'expanded' : ''}`}
+                    />
+                  </button>
+                  {historyOfficialExpanded && (
+                    <div className="sidebar-collapsible-list">
+                      {historyMeta.officialWithCounts.map(({ group: g, count }) => {
+                        const isAct = historyFilter.kind === 'group' && historyFilter.groupId === g.id;
+                        return (
+                          <button
+                            key={g.id}
+                            type="button"
+                            className={`group-row sidebar-nested-row ${isAct ? 'active' : ''}`}
+                            onClick={() => {
+                              onSelectHistoryFilter?.({ kind: 'group', groupId: g.id, label: g.name });
+                              onClose();
+                            }}
+                          >
+                            <Folder size={15} color={isAct ? 'var(--text-primary)' : 'var(--text-secondary)'} />
+                            <span className="group-row-name">{g.name}</span>
+                            <span className="sidebar-entry-count">{count}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="sidebar-section">
+                <button
+                  type="button"
+                  className={`sidebar-entry-btn ${historyMediaExpanded ? 'expanded' : ''}`}
+                  onClick={() => setHistoryMediaExpanded((v) => !v)}
+                >
+                  <Rss size={16} color="var(--text-secondary)" />
+                  <span style={{ flex: 1, textAlign: 'left' }}>已读媒体</span>
+                  <span className="sidebar-entry-count">{historyMeta.sortedSources.length}</span>
+                  <ChevronRight
+                    size={15}
+                    color="var(--text-muted)"
+                    className={`sidebar-chevron ${historyMediaExpanded ? 'expanded' : ''}`}
+                  />
+                </button>
+                {historyMediaExpanded && (
+                  <div className="sidebar-collapsible-list">
+                    {historyMeta.sortedSources.length === 0 ? (
+                      <div className="sidebar-empty-retry" style={{ cursor: 'default' }}>
+                        暂无已读媒体
+                      </div>
+                    ) : (
+                      historyMeta.sortedSources.map((s) => {
+                        const isAct =
+                          historyFilter.kind === 'source' &&
+                          Boolean(s.sourceId) &&
+                          historyFilter.sourceId === s.sourceId;
+                        const fakeSource: MediaSource = s.sourceObj || {
+                          id: s.sourceId || s.name,
+                          name: s.name,
+                          url: '',
+                          type: 'rss',
+                          logo: '',
+                          full: 0,
+                          status: 1,
+                        };
+                        return (
+                          <button
+                            key={s.sourceId || s.name}
+                            type="button"
+                            className={`group-row sidebar-nested-row ${isAct ? 'active' : ''}`}
+                            onClick={() => {
+                              if (s.sourceId) {
+                                onSelectHistoryFilter?.({ kind: 'source', sourceId: s.sourceId, label: s.name });
+                              }
+                              onClose();
+                            }}
+                          >
+                            <MediaLogo source={fakeSource} />
+                            <span className="group-row-name">{s.name}</span>
+                            <span className="sidebar-entry-count">{s.count}</span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
           {/* 全部内容 + 自定义分组（右侧显示订阅数 + 箭头直达编辑）+ 添加分组 */}
           <div className="sidebar-section">
             {allGroup && (
@@ -421,6 +692,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </div>
             )}
           </div>
+            </>
+          )}
         </div>
       </aside>
     </>

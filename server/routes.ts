@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import os from 'node:os';
 import { Readable } from 'node:stream';
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
@@ -6,17 +8,20 @@ import type { AppDatabase } from './db.js';
 import type { YinRssClient } from './yinrssClient.js';
 import { isSafePublicHttpUrl, type DownloadManager } from './downloadManager.js';
 import type { ExportFormat, GroupExporter } from './exporter.js';
+import type { HistoryColdService } from './historyCold.js';
+import type { HistorySyncRecord } from './types.js';
 
 export interface RouteDeps {
   db: AppDatabase;
   client: YinRssClient;
   downloads: DownloadManager;
   exporter: GroupExporter;
+  historyCold: HistoryColdService;
   port: number;
 }
 
 export function createApiRouter(deps: RouteDeps): Router {
-  const { db, client, downloads, exporter, port } = deps;
+  const { db, client, downloads, exporter, historyCold, port } = deps;
   const router = Router();
 
   const asyncHandler =
@@ -474,19 +479,229 @@ export function createApiRouter(deps: RouteDeps): Router {
     })
   );
 
-  // ---------- Read History ----------
-  router.get('/read-history', (_req, res) => {
-    res.json({ ok: true, ids: db.listReadIds() });
+  // ---------- Tiered Read History, LAN Sync & Weekly Cold Archive ----------
+  router.get('/read-history', (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q : undefined;
+    const fulltext = req.query.fulltext === '1' || req.query.fulltext === 'true';
+    const sourceId = typeof req.query.sourceId === 'string' ? req.query.sourceId : undefined;
+    const weekKey = typeof req.query.weekKey === 'string' ? req.query.weekKey : undefined;
+    const monthKey = typeof req.query.monthKey === 'string' ? req.query.monthKey : undefined;
+    const wantFull = req.query.full === '1' || Boolean(q || sourceId || weekKey || monthKey);
+    const ids = db.listReadIds();
+    if (wantFull) {
+      const items = db.listReadHistory({ q, fulltext, sourceId, weekKey, monthKey });
+      res.json({ ok: true, ids, items });
+      return;
+    }
+    res.json({ ok: true, ids });
   });
 
   router.post('/read-history', (req, res) => {
-    const { articleId, title, source } = req.body ?? {};
+    const { articleId, title, source, sourceId, url, publishedAt, device } = req.body ?? {};
     if (!articleId) {
       res.status(400).json({ ok: false, error: '缺少 articleId' });
       return;
     }
-    db.markRead(String(articleId), String(title || ''), String(source || ''));
+    db.markRead(String(articleId), String(title || ''), String(source || ''), {
+      sourceId: typeof sourceId === 'string' ? sourceId : undefined,
+      url: typeof url === 'string' ? url : undefined,
+      publishedAt: typeof publishedAt === 'string' ? publishedAt : undefined,
+      device: typeof device === 'string' ? device : 'desktop',
+    });
     res.json({ ok: true });
+  });
+
+  router.post(
+    '/read-history/snapshot',
+    asyncHandler(async (req, res) => {
+      const body = req.body ?? {};
+      if (!body.articleId) {
+        res.status(400).json({ ok: false, error: '缺少 articleId' });
+        return;
+      }
+      await historyCold.saveSnapshotWithCold({
+        articleId: String(body.articleId),
+        title: String(body.title || ''),
+        sourceId: typeof body.sourceId === 'string' ? body.sourceId : '',
+        source: String(body.source || ''),
+        url: typeof body.url === 'string' ? body.url : '',
+        publishedAt: typeof body.publishedAt === 'string' ? body.publishedAt : '',
+        contentText: typeof body.contentText === 'string' ? body.contentText : undefined,
+        imageUrls: Array.isArray(body.imageUrls) ? body.imageUrls.map(String) : undefined,
+        charCount: typeof body.charCount === 'number' ? body.charCount : undefined,
+        rawHtml: typeof body.rawHtml === 'string' ? body.rawHtml : undefined,
+        saveColdImages: body.saveColdImages !== false,
+        device: typeof body.device === 'string' ? body.device : 'desktop',
+      });
+      res.json({ ok: true });
+    })
+  );
+
+  router.get('/read-history/export/jsonl', (req, res) => {
+    const weekKey = typeof req.query.weekKey === 'string' ? req.query.weekKey : undefined;
+    const monthKey = typeof req.query.monthKey === 'string' ? req.query.monthKey : undefined;
+    const year = typeof req.query.year === 'string' ? req.query.year : undefined;
+    const records = db.exportHistorySyncRecords({
+      weekKey,
+      monthKey,
+      year,
+      includeContent: true,
+      includeColdHtml: false,
+    });
+    const body = records.map((r) => JSON.stringify(r)).join('\n') + (records.length ? '\n' : '');
+    const stamp = weekKey || monthKey || year || new Date().toISOString().slice(0, 10);
+    const filename = `rss-history-${stamp}.jsonl`;
+    res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
+    res.send(body);
+  });
+
+  router.post('/read-history/import/jsonl', (req, res) => {
+    const text = typeof req.body?.text === 'string' ? req.body.text : '';
+    const mode = req.body?.mode === 'replace' ? 'replace' : 'merge';
+    const records: HistorySyncRecord[] = [];
+    const trimmed = text.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        const arr = JSON.parse(trimmed);
+        if (Array.isArray(arr)) {
+          for (const item of arr) if (item?.articleId) records.push(item as HistorySyncRecord);
+        }
+      } catch {
+        res.status(400).json({ ok: false, error: 'JSON 格式解析失败' });
+        return;
+      }
+    } else {
+      for (const line of trimmed.split(/\r?\n/)) {
+        const l = line.trim();
+        if (!l) continue;
+        try {
+          const item = JSON.parse(l) as HistorySyncRecord;
+          if (item?.articleId) records.push(item);
+        } catch {
+          // ignore bad line
+        }
+      }
+    }
+    const result = db.mergeHistorySyncRecords(records, mode);
+    res.json({ ok: true, ...result, mode });
+  });
+
+  router.get('/read-history/export/cold-bundle', (req, res) => {
+    const weekKey = typeof req.query.weekKey === 'string' ? req.query.weekKey : undefined;
+    const { filename, buffer } = historyCold.exportColdBundle(weekKey);
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
+    res.send(buffer);
+  });
+
+  router.post('/read-history/import/cold-bundle', (req, res) => {
+    const mode = req.query.mode === 'replace' || req.body?.mode === 'replace' ? 'replace' : 'merge';
+    let buf: Buffer | null = null;
+    if (Buffer.isBuffer(req.body)) {
+      buf = req.body;
+    } else if (typeof req.body?.base64 === 'string') {
+      const raw = req.body.base64.includes(',') ? req.body.base64.split(',').pop() : req.body.base64;
+      buf = Buffer.from(raw, 'base64');
+    }
+    if (!buf || buf.byteLength === 0) {
+      res.status(400).json({ ok: false, error: '归档包内容为空' });
+      return;
+    }
+    const result = historyCold.importColdBundle(buf, mode);
+    res.json({ ok: true, ...result, mode });
+  });
+
+  router.get('/read-history/cold/stats', (_req, res) => {
+    res.json({ ok: true, stats: db.getColdStagingStats() });
+  });
+
+  router.get('/read-history/cold/weeks', (_req, res) => {
+    res.json({ ok: true, items: db.listColdWeeks(), archiveDir: db.coldArchivesDir });
+  });
+
+  router.post(
+    '/read-history/cold/weeks/:weekKey/backfill',
+    asyncHandler(async (req, res) => {
+      const weekKey = decodeURIComponent(String(req.params.weekKey));
+      const result = await historyCold.backfillWeekImages(weekKey);
+      res.json({ ok: true, weekKey, ...result });
+    })
+  );
+
+  router.post(
+    '/read-history/cold/weeks/:weekKey/archive',
+    asyncHandler(async (req, res) => {
+      const weekKey = decodeURIComponent(String(req.params.weekKey));
+      const excludeArticleIds = Array.isArray(req.body?.excludeArticleIds)
+        ? req.body.excludeArticleIds.map(String)
+        : [];
+      const cleanStagingAfter = Boolean(req.body?.cleanStagingAfter);
+      const result = historyCold.archiveColdWeek(weekKey, { excludeArticleIds, cleanStagingAfter });
+      res.json({ ok: true, ...result });
+    })
+  );
+
+  router.get('/read-history/cold/weeks/:weekKey/download', (req, res) => {
+    const weekKey = decodeURIComponent(String(req.params.weekKey));
+    const rec = db.getColdArchiveRecord(weekKey);
+    if (!rec || !fs.existsSync(rec.archivePath)) {
+      res.status(404).json({ ok: false, error: '尚未生成该周的冷归档文件' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(rec.filename)}`);
+    fs.createReadStream(rec.archivePath).pipe(res);
+  });
+
+  router.delete('/read-history/cold/weeks/:weekKey/staging', (req, res) => {
+    const weekKey = decodeURIComponent(String(req.params.weekKey));
+    const result = db.cleanWeekColdStaging(weekKey);
+    res.json({ ok: true, weekKey, ...result });
+  });
+
+  router.post('/read-history/cold/open-dir', (_req, res) => {
+    try {
+      if (process.platform === 'win32') {
+        spawn('explorer', [db.coldArchivesDir], { detached: true, stdio: 'ignore' }).unref();
+      }
+    } catch {
+      // ignore
+    }
+    res.json({ ok: true, path: db.coldArchivesDir });
+  });
+
+  router.get('/read-history/lan-sync/status', (_req, res) => {
+    res.json({ ok: true, status: historyCold.getLanSyncStatus() });
+  });
+
+  router.post(
+    '/read-history/lan-sync/start',
+    asyncHandler(async (req, res) => {
+      const portNum = Number(req.body?.port || 13457);
+      const status = await historyCold.startLanSyncServer(portNum);
+      res.json({ ok: true, status });
+    })
+  );
+
+  router.post(
+    '/read-history/lan-sync/stop',
+    asyncHandler(async (_req, res) => {
+      const status = await historyCold.stopLanSyncServer();
+      res.json({ ok: true, status });
+    })
+  );
+
+  router.get('/read-history/:articleId/content', (req, res) => {
+    const articleId = decodeURIComponent(String(req.params.articleId));
+    const data = db.getHistoryContent(articleId);
+    res.json({ ok: true, ...data });
+  });
+
+  router.delete('/read-history/:articleId', (req, res) => {
+    const articleId = decodeURIComponent(String(req.params.articleId));
+    const ok = db.deleteReadHistoryItem(articleId);
+    res.json({ ok });
   });
 
   router.delete('/read-history', (_req, res) => {

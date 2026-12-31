@@ -144,6 +144,101 @@ export interface DownloadJob {
   finishedAt?: string;
 }
 
-export type ActiveTab = 'feed' | 'favorites' | 'settings' | 'custom-groups';
+export interface ReadHistoryItem {
+  articleId: string;
+  title: string;
+  sourceId: string;
+  source: string;
+  url: string;
+  publishedAt: string;
+  firstReadAt: string;
+  lastReadAt: string;
+  readAt: string;
+  readCount: number;
+  charCount: number;
+  hasContent: boolean;
+  hasColdHtml: boolean;
+  coldImageCount: number;
+  coldImageBytes: number;
+  coldPendingImages: boolean;
+  devices: string[];
+  weekKey: string;
+}
+
+export interface ReadHistoryContent {
+  articleId: string;
+  contentText: string;
+  imageUrls: string[];
+  savedAt: string;
+}
+
+export interface ColdImageMeta {
+  sha1: string;
+  ext: string;
+  originalUrl: string;
+  bytes: number;
+}
+
+export interface HistorySyncRecord {
+  articleId: string;
+  title: string;
+  sourceId: string;
+  source: string;
+  url: string;
+  publishedAt: string;
+  firstReadAt: string;
+  lastReadAt: string;
+  readCount: number;
+  charCount: number;
+  devices: string[];
+  contentText: string;
+  imageUrls: string[];
+  coldPendingImages?: boolean;
+  coldHtml?: string | null;
+  coldImages?: ColdImageMeta[];
+}
+
+export interface ColdWeekSummary {
+  weekKey: string;
+  dateRange: string;
+  articleCount: number;
+  coldHtmlCount: number;
+  pendingImageArticles: number;
+  imageCount: number;
+  stagingBytes: number;
+  devices: Record<string, number>;
+  archivedAt: string | null;
+  archiveFilename: string | null;
+  archivePath: string | null;
+}
+
+export interface LanSyncStatus {
+  running: boolean;
+  port: number;
+  pin: string;
+  addresses: string[];
+  receivedArticles: number;
+  receivedImages: number;
+  lastClientPlatform: string | null;
+  lastSyncAt: string | null;
+}
+
+export interface ColdStagingStats {
+  htmlCount: number;
+  imageCount: number;
+  totalBytes: number;
+  articleCount: number;
+  contentCount: number;
+}
+
+export type ActiveTab = 'feed' | 'history' | 'favorites' | 'settings' | 'custom-groups';
 export type ThemeMode = 'light' | 'paper' | 'dark';
 export type FontScale = 'sm' | 'md' | 'lg' | 'xl';
+export type ColdImageMode = 'wifi' | 'always' | 'off';
+
+export type HistoryFilter =
+  | { kind: 'all' }
+  | { kind: 'group'; groupId: string; label: string }
+  | { kind: 'source'; sourceId: string; label: string }
+  | { kind: 'week'; weekKey: string; label: string }
+  | { kind: 'month'; monthKey: string; label: string };

@@ -3,6 +3,7 @@
 mod db;
 mod downloader;
 mod exporter;
+mod history_cold;
 mod models;
 mod rss;
 mod server;

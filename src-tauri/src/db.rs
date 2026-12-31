@@ -1,7 +1,8 @@
 use crate::models::*;
-use chrono::Utc;
+use chrono::{Datelike, Local, NaiveDate, Utc, Weekday};
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
+use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,72 @@ use std::sync::Mutex;
 pub struct AppDatabase {
     pub data_dir: PathBuf,
     pub media_dir: PathBuf,
+    pub cold_articles_dir: PathBuf,
+    pub cold_images_dir: PathBuf,
+    pub cold_archives_dir: PathBuf,
     conn: Mutex<Connection>,
+}
+
+pub struct SaveHistorySnapshotInput {
+    pub article_id: String,
+    pub title: String,
+    pub source_id: String,
+    pub source: String,
+    pub url: String,
+    pub published_at: String,
+    pub content_text: String,
+    pub image_urls: Vec<String>,
+    pub char_count: i64,
+    pub cold_html: Option<String>,
+    pub cold_images: Vec<ColdImageMeta>,
+    pub cold_pending_images: Option<bool>,
+    pub device: String,
+}
+
+pub struct HistoryContentResult {
+    pub item: Option<ReadHistoryItem>,
+    pub content: Option<ReadHistoryContent>,
+    pub cold_html: Option<String>,
+    pub cold_images: Vec<ColdImageMeta>,
+}
+
+pub fn sha1_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+pub fn compute_iso_week_key(iso: &str) -> String {
+    let date = chrono::DateTime::parse_from_rfc3339(iso)
+        .map(|dt| dt.with_timezone(&Local).date_naive())
+        .or_else(|_| {
+            let prefix = iso.get(0..10).unwrap_or("");
+            NaiveDate::parse_from_str(prefix, "%Y-%m-%d")
+        })
+        .unwrap_or_else(|_| Local::now().date_naive());
+    let iw = date.iso_week();
+    format!("{:04}-W{:02}", iw.year(), iw.week())
+}
+
+pub fn format_week_date_range(week_key: &str) -> String {
+    let parts: Vec<&str> = week_key.split("-W").collect();
+    if parts.len() != 2 {
+        return week_key.to_string();
+    }
+    let Ok(year) = parts[0].parse::<i32>() else {
+        return week_key.to_string();
+    };
+    let Ok(week) = parts[1].parse::<u32>() else {
+        return week_key.to_string();
+    };
+    if let (Some(mon), Some(sun)) = (
+        NaiveDate::from_isoywd_opt(year, week, Weekday::Mon),
+        NaiveDate::from_isoywd_opt(year, week, Weekday::Sun),
+    ) {
+        format!("{} ~ {}", mon.format("%m-%d"), sun.format("%m-%d"))
+    } else {
+        week_key.to_string()
+    }
 }
 
 pub struct SaveFavoriteInput {
@@ -80,8 +146,14 @@ fn parse_assets(raw: &str) -> Vec<OfflineAsset> {
 impl AppDatabase {
     pub fn open(data_dir: PathBuf) -> Result<Self, String> {
         let media_dir = data_dir.join("media");
+        let cold_articles_dir = data_dir.join("history-cold").join("articles");
+        let cold_images_dir = data_dir.join("history-cold").join("images");
+        let cold_archives_dir = data_dir.join("history-archives");
         fs::create_dir_all(&data_dir).map_err(|e| format!("create dataDir: {e}"))?;
         fs::create_dir_all(&media_dir).map_err(|e| format!("create mediaDir: {e}"))?;
+        fs::create_dir_all(&cold_articles_dir).map_err(|e| format!("create coldArticlesDir: {e}"))?;
+        fs::create_dir_all(&cold_images_dir).map_err(|e| format!("create coldImagesDir: {e}"))?;
+        fs::create_dir_all(&cold_archives_dir).map_err(|e| format!("create coldArchivesDir: {e}"))?;
 
         let db_path = data_dir.join("rss-reader.db");
         let conn = Connection::open(&db_path).map_err(|e| format!("open sqlite: {e}"))?;
@@ -91,6 +163,9 @@ impl AppDatabase {
         let db = Self {
             data_dir,
             media_dir,
+            cold_articles_dir,
+            cold_images_dir,
+            cold_archives_dir,
             conn: Mutex::new(conn),
         };
         db.init_schema()?;
@@ -219,6 +294,23 @@ impl AppDatabase {
               read_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS read_history_content (
+              article_id TEXT PRIMARY KEY,
+              content_text TEXT NOT NULL DEFAULT '',
+              image_urls_json TEXT NOT NULL DEFAULT '[]',
+              saved_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS cold_archives (
+              week_key TEXT PRIMARY KEY,
+              article_count INTEGER NOT NULL DEFAULT 0,
+              image_count INTEGER NOT NULL DEFAULT 0,
+              archive_bytes INTEGER NOT NULL DEFAULT 0,
+              filename TEXT NOT NULL DEFAULT '',
+              archive_path TEXT NOT NULL DEFAULT '',
+              archived_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS upstream_cache (
               cache_key TEXT PRIMARY KEY,
               payload_json TEXT NOT NULL,
@@ -286,6 +378,62 @@ impl AppDatabase {
             let _ = conn.execute(
                 "ALTER TABLE favorite_articles ADD COLUMN total_bytes INTEGER NOT NULL DEFAULT 0",
                 [],
+            );
+        }
+
+        // Idempotent migration for tiered read_history columns
+        let mut hstmt = conn
+            .prepare("PRAGMA table_info(read_history)")
+            .map_err(|e| e.to_string())?;
+        let hcols: Vec<String> = hstmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+        drop(hstmt);
+        let needed: &[(&str, &str)] = &[
+            ("source_id", "TEXT NOT NULL DEFAULT ''"),
+            ("url", "TEXT NOT NULL DEFAULT ''"),
+            ("published_at", "TEXT NOT NULL DEFAULT ''"),
+            ("first_read_at", "TEXT NOT NULL DEFAULT ''"),
+            ("read_count", "INTEGER NOT NULL DEFAULT 1"),
+            ("char_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("has_content", "INTEGER NOT NULL DEFAULT 0"),
+            ("has_cold_html", "INTEGER NOT NULL DEFAULT 0"),
+            ("cold_images_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("cold_image_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("cold_pending_images", "INTEGER NOT NULL DEFAULT 0"),
+            ("devices_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("week_key", "TEXT NOT NULL DEFAULT ''"),
+        ];
+        for (col, decl) in needed {
+            if !hcols.iter().any(|c| c == col) {
+                let _ = conn.execute(
+                    &format!("ALTER TABLE read_history ADD COLUMN {} {}", col, decl),
+                    [],
+                );
+            }
+        }
+        let _ = conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_read_history_read_at ON read_history(read_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_read_history_week ON read_history(week_key);
+             CREATE INDEX IF NOT EXISTS idx_read_history_source ON read_history(source_id);",
+        );
+        // Backfill missing first_read_at / week_key on legacy rows
+        let missing: Vec<(String, String)> = conn
+            .prepare("SELECT article_id, read_at FROM read_history WHERE week_key = '' OR first_read_at = ''")
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .ok()
+                    .map(|rows| rows.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
+        for (aid, rat) in missing {
+            let wk = compute_iso_week_key(&rat);
+            let _ = conn.execute(
+                "UPDATE read_history SET first_read_at = CASE WHEN first_read_at = '' THEN ?1 ELSE first_read_at END, week_key = CASE WHEN week_key = '' THEN ?2 ELSE week_key END WHERE article_id = ?3",
+                params![&rat, &wk, &aid],
             );
         }
         Ok(())
@@ -528,10 +676,101 @@ impl AppDatabase {
         );
     }
 
-    // ---------- Read History ----------
+    // ---------- Tiered Read History (Hot + Warm Scheme B + Cold Staging) ----------
+    pub fn cold_html_path(&self, article_id: &str) -> PathBuf {
+        self.cold_articles_dir
+            .join(format!("{}.html", sha1_hex(article_id.as_bytes())))
+    }
+
+    pub fn cold_image_path(&self, sha1: &str, ext: &str) -> PathBuf {
+        let clean_ext: String = ext
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let final_ext = if clean_ext.is_empty() {
+            "jpg".to_string()
+        } else {
+            clean_ext
+        };
+        self.cold_images_dir.join(format!("{}.{}", sha1, final_ext))
+    }
+
+    pub fn write_cold_html(&self, article_id: &str, html: &str) {
+        let _ = fs::write(self.cold_html_path(article_id), html.as_bytes());
+    }
+
+    pub fn read_cold_html(&self, article_id: &str) -> Option<String> {
+        fs::read_to_string(self.cold_html_path(article_id)).ok()
+    }
+
+    pub fn save_cold_image_bytes(&self, sha1: &str, ext: &str, bytes: &[u8]) -> PathBuf {
+        let p = self.cold_image_path(sha1, ext);
+        if !p.exists() {
+            let _ = fs::write(&p, bytes);
+        }
+        p
+    }
+
+    pub fn list_cold_image_hashes(&self) -> HashSet<String> {
+        let mut out = HashSet::new();
+        if let Ok(entries) = fs::read_dir(&self.cold_images_dir) {
+            for entry in entries.flatten() {
+                if let Some(stem) = entry.path().file_stem().and_then(|s| s.to_str()) {
+                    out.insert(stem.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    fn parse_cold_images(raw: &str) -> Vec<ColdImageMeta> {
+        serde_json::from_str::<Vec<ColdImageMeta>>(raw).unwrap_or_default()
+    }
+
+    fn map_history_row(r: &rusqlite::Row) -> rusqlite::Result<ReadHistoryItem> {
+        let read_at: String = r.get(7)?;
+        let first_read_at_raw: String = r.get::<_, Option<String>>(6)?.unwrap_or_default();
+        let first_read_at = if first_read_at_raw.is_empty() {
+            read_at.clone()
+        } else {
+            first_read_at_raw
+        };
+        let cold_imgs_raw: String = r.get::<_, Option<String>>(12)?.unwrap_or_else(|| "[]".into());
+        let cold_imgs = Self::parse_cold_images(&cold_imgs_raw);
+        let devices_raw: String = r.get::<_, Option<String>>(15)?.unwrap_or_else(|| "[]".into());
+        let devices = parse_string_vec(&devices_raw);
+        let week_raw: String = r.get::<_, Option<String>>(16)?.unwrap_or_default();
+        let week_key = if week_raw.is_empty() {
+            compute_iso_week_key(&read_at)
+        } else {
+            week_raw
+        };
+        Ok(ReadHistoryItem {
+            article_id: r.get(0)?,
+            title: r.get(1)?,
+            source: r.get(2)?,
+            source_id: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            url: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            published_at: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            first_read_at,
+            last_read_at: read_at.clone(),
+            read_at,
+            read_count: r.get::<_, Option<i64>>(8)?.unwrap_or(1),
+            char_count: r.get::<_, Option<i64>>(9)?.unwrap_or(0),
+            has_content: r.get::<_, Option<i64>>(10)?.unwrap_or(0) > 0,
+            has_cold_html: r.get::<_, Option<i64>>(11)?.unwrap_or(0) > 0,
+            cold_image_count: cold_imgs.len() as i64,
+            cold_image_bytes: r.get::<_, Option<i64>>(13)?.unwrap_or(0),
+            cold_pending_images: r.get::<_, Option<i64>>(14)?.unwrap_or(0) > 0,
+            devices,
+            week_key,
+        })
+    }
+
     pub fn list_read_ids(&self) -> Vec<String> {
         let Ok(conn) = self.conn.lock() else { return vec![] };
-        let Ok(mut stmt) = conn.prepare("SELECT article_id FROM read_history ORDER BY read_at DESC LIMIT 5000") else {
+        let Ok(mut stmt) = conn.prepare("SELECT article_id FROM read_history ORDER BY read_at DESC") else {
             return vec![];
         };
         stmt.query_map([], |r| r.get::<_, String>(0))
@@ -539,20 +778,1005 @@ impl AppDatabase {
             .unwrap_or_default()
     }
 
+    #[allow(dead_code)]
     pub fn mark_read(&self, article_id: &str, title: &str, source: &str) {
+        self.mark_read_full(article_id, title, source, "", "", "", "desktop");
+    }
+
+    pub fn mark_read_full(
+        &self,
+        article_id: &str,
+        title: &str,
+        source: &str,
+        source_id: &str,
+        url: &str,
+        published_at: &str,
+        device: &str,
+    ) {
         let Ok(conn) = self.conn.lock() else { return };
         let now = now_iso();
+        let week_key = compute_iso_week_key(&now);
+        let dev = if device.is_empty() { "desktop" } else { device };
+
+        let existing: Option<(String, String, String, String, i64, String)> = conn
+            .query_row(
+                "SELECT source_id, url, published_at, first_read_at, read_count, devices_json FROM read_history WHERE article_id = ?1",
+                params![article_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                        r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                        r.get::<_, Option<String>>(5)?.unwrap_or_else(|| "[]".into()),
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten();
+
+        let (prev_sid, prev_url, prev_pub, prev_first, prev_cnt, prev_devs) = existing.unwrap_or_default();
+        let mut devs = parse_string_vec(&prev_devs);
+        if !devs.iter().any(|d| d == dev) {
+            devs.push(dev.to_string());
+        }
+        let final_sid = if !source_id.is_empty() { source_id } else { &prev_sid };
+        let final_url = if !url.is_empty() { url } else { &prev_url };
+        let final_pub = if !published_at.is_empty() { published_at } else { &prev_pub };
+        let final_first = if !prev_first.is_empty() { prev_first } else { now.clone() };
+        let final_cnt = prev_cnt + 1;
+
         let _ = conn.execute(
-            "INSERT INTO read_history(article_id, title, source, read_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(article_id) DO UPDATE SET read_at = excluded.read_at, title = excluded.title",
-            params![article_id, title, source, now],
+            "INSERT INTO read_history(
+               article_id, title, source, source_id, url, published_at,
+               first_read_at, read_at, read_count, devices_json, week_key
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(article_id) DO UPDATE SET
+               title = CASE WHEN excluded.title != '' THEN excluded.title ELSE read_history.title END,
+               source = CASE WHEN excluded.source != '' THEN excluded.source ELSE read_history.source END,
+               source_id = CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE read_history.source_id END,
+               url = CASE WHEN excluded.url != '' THEN excluded.url ELSE read_history.url END,
+               published_at = CASE WHEN excluded.published_at != '' THEN excluded.published_at ELSE read_history.published_at END,
+               read_at = excluded.read_at,
+               read_count = excluded.read_count,
+               devices_json = excluded.devices_json,
+               week_key = excluded.week_key",
+            params![
+                article_id,
+                title,
+                source,
+                final_sid,
+                final_url,
+                final_pub,
+                final_first,
+                &now,
+                final_cnt,
+                serde_json::to_string(&devs).unwrap_or_else(|_| "[]".into()),
+                &week_key
+            ],
         );
+    }
+
+    pub fn save_history_snapshot(&self, input: SaveHistorySnapshotInput) {
+        if let Some(ref html) = input.cold_html {
+            if !html.is_empty() {
+                self.write_cold_html(&input.article_id, html);
+            }
+        }
+        let Ok(conn) = self.conn.lock() else { return };
+        let now = now_iso();
+        let dev = if input.device.is_empty() { "desktop".to_string() } else { input.device.clone() };
+
+        let existing: Option<(String, String, String, String, String, String, String, i64, i64, i64, String, i64, String, String)> = conn
+            .query_row(
+                "SELECT title, source, source_id, url, published_at, first_read_at, read_at,
+                        read_count, char_count, has_cold_html, cold_images_json, cold_pending_images,
+                        devices_json, week_key
+                 FROM read_history WHERE article_id = ?1",
+                params![&input.article_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                        r.get::<_, Option<i64>>(7)?.unwrap_or(1),
+                        r.get::<_, Option<i64>>(8)?.unwrap_or(0),
+                        r.get::<_, Option<i64>>(9)?.unwrap_or(0),
+                        r.get::<_, Option<String>>(10)?.unwrap_or_else(|| "[]".into()),
+                        r.get::<_, Option<i64>>(11)?.unwrap_or(0),
+                        r.get::<_, Option<String>>(12)?.unwrap_or_else(|| "[]".into()),
+                        r.get::<_, Option<String>>(13)?.unwrap_or_default(),
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten();
+
+        let existing_c: Option<(String, String)> = conn
+            .query_row(
+                "SELECT content_text, image_urls_json FROM read_history_content WHERE article_id = ?1",
+                params![&input.article_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+
+        let (prev_text, prev_urls_raw) = existing_c.unwrap_or_else(|| (String::new(), "[]".into()));
+        let merged_text = if input.content_text.len() >= prev_text.len() {
+            input.content_text.clone()
+        } else {
+            prev_text
+        };
+        let mut url_list = parse_string_vec(&prev_urls_raw);
+        url_list.extend(input.image_urls.iter().cloned());
+        let merged_urls = dedupe_strings(&url_list);
+
+        if !merged_text.is_empty() || !merged_urls.is_empty() {
+            let _ = conn.execute(
+                "INSERT INTO read_history_content(article_id, content_text, image_urls_json, saved_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(article_id) DO UPDATE SET
+                   content_text = excluded.content_text,
+                   image_urls_json = excluded.image_urls_json,
+                   saved_at = excluded.saved_at",
+                params![
+                    &input.article_id,
+                    &merged_text,
+                    serde_json::to_string(&merged_urls).unwrap_or_else(|_| "[]".into()),
+                    &now
+                ],
+            );
+        }
+
+        let (
+            prev_title,
+            prev_source,
+            prev_sid,
+            prev_url,
+            prev_pub,
+            prev_first,
+            prev_read_at,
+            prev_cnt,
+            prev_chars,
+            prev_cold_html,
+            prev_cold_imgs_raw,
+            prev_pending,
+            prev_devs_raw,
+            prev_week,
+        ) = existing.unwrap_or_else(|| {
+            (
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                1,
+                0,
+                0,
+                "[]".into(),
+                0,
+                "[]".into(),
+                String::new(),
+            )
+        });
+
+        let mut img_map: HashMap<String, ColdImageMeta> = HashMap::new();
+        for img in Self::parse_cold_images(&prev_cold_imgs_raw) {
+            if !img.sha1.is_empty() {
+                img_map.insert(img.sha1.clone(), img);
+            }
+        }
+        for img in input.cold_images {
+            if !img.sha1.is_empty() {
+                img_map.insert(img.sha1.clone(), img);
+            }
+        }
+        let merged_imgs: Vec<ColdImageMeta> = img_map.into_values().collect();
+        let cold_image_bytes: i64 = merged_imgs.iter().map(|i| i.bytes).sum();
+
+        let mut devs = parse_string_vec(&prev_devs_raw);
+        if !devs.iter().any(|d| d == &dev) {
+            devs.push(dev);
+        }
+        let read_at = if !prev_read_at.is_empty() { prev_read_at } else { now.clone() };
+        let first_read_at = if !prev_first.is_empty() { prev_first } else { read_at.clone() };
+        let week_key = if !prev_week.is_empty() { prev_week } else { compute_iso_week_key(&read_at) };
+        let has_cold_html = if input.cold_html.as_deref().map(|s| !s.is_empty()).unwrap_or(false) || prev_cold_html > 0 {
+            1i64
+        } else {
+            0i64
+        };
+        let cold_pending = if !merged_imgs.is_empty() {
+            0i64
+        } else if let Some(p) = input.cold_pending_images {
+            if p { 1 } else { 0 }
+        } else {
+            prev_pending
+        };
+        let non_ws_chars = merged_text.chars().filter(|c| !c.is_whitespace()).count() as i64;
+        let char_count = input.char_count.max(prev_chars).max(non_ws_chars);
+        let has_content = if !merged_text.is_empty() { 1i64 } else { 0i64 };
+
+        let _ = conn.execute(
+            "INSERT INTO read_history(
+               article_id, title, source, source_id, url, published_at,
+               first_read_at, read_at, read_count, char_count, has_content,
+               has_cold_html, cold_images_json, cold_image_bytes, cold_pending_images,
+               devices_json, week_key
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ON CONFLICT(article_id) DO UPDATE SET
+               title = CASE WHEN excluded.title != '' THEN excluded.title ELSE read_history.title END,
+               source = CASE WHEN excluded.source != '' THEN excluded.source ELSE read_history.source END,
+               source_id = CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE read_history.source_id END,
+               url = CASE WHEN excluded.url != '' THEN excluded.url ELSE read_history.url END,
+               published_at = CASE WHEN excluded.published_at != '' THEN excluded.published_at ELSE read_history.published_at END,
+               char_count = MAX(read_history.char_count, excluded.char_count),
+               has_content = MAX(read_history.has_content, excluded.has_content),
+               has_cold_html = MAX(read_history.has_cold_html, excluded.has_cold_html),
+               cold_images_json = excluded.cold_images_json,
+               cold_image_bytes = excluded.cold_image_bytes,
+               cold_pending_images = excluded.cold_pending_images,
+               devices_json = excluded.devices_json",
+            params![
+                &input.article_id,
+                if !input.title.is_empty() { &input.title } else { &prev_title },
+                if !input.source.is_empty() { &input.source } else { &prev_source },
+                if !input.source_id.is_empty() { &input.source_id } else { &prev_sid },
+                if !input.url.is_empty() { &input.url } else { &prev_url },
+                if !input.published_at.is_empty() { &input.published_at } else { &prev_pub },
+                &first_read_at,
+                &read_at,
+                prev_cnt.max(1),
+                char_count,
+                has_content,
+                has_cold_html,
+                serde_json::to_string(&merged_imgs).unwrap_or_else(|_| "[]".into()),
+                cold_image_bytes,
+                cold_pending,
+                serde_json::to_string(&devs).unwrap_or_else(|_| "[]".into()),
+                &week_key
+            ],
+        );
+    }
+
+    pub fn list_read_history(
+        &self,
+        q: Option<&str>,
+        fulltext: bool,
+        source_id: Option<&str>,
+        week_key: Option<&str>,
+        month_key: Option<&str>,
+    ) -> Vec<ReadHistoryItem> {
+        let Ok(conn) = self.conn.lock() else { return vec![] };
+        let mut where_clauses: Vec<String> = Vec::new();
+        let mut binds: Vec<String> = Vec::new();
+        if let Some(sid) = source_id.filter(|s| !s.is_empty()) {
+            where_clauses.push("h.source_id = ?".into());
+            binds.push(sid.to_string());
+        }
+        if let Some(wk) = week_key.filter(|s| !s.is_empty()) {
+            where_clauses.push("h.week_key = ?".into());
+            binds.push(wk.to_string());
+        }
+        if let Some(mk) = month_key.filter(|s| !s.is_empty()) {
+            where_clauses.push("substr(h.read_at, 1, 7) = ?".into());
+            binds.push(mk.to_string());
+        }
+        let q_trim = q.map(str::trim).unwrap_or("");
+        let join_content = !q_trim.is_empty() && fulltext;
+        if !q_trim.is_empty() {
+            for term in q_trim.split(|c: char| c.is_whitespace() || c == ',' || c == '，').filter(|s| !s.is_empty()) {
+                let like = format!("%{}%", term);
+                if join_content {
+                    where_clauses.push("(h.title LIKE ? OR h.source LIKE ? OR COALESCE(c.content_text, '') LIKE ?)".into());
+                    binds.push(like.clone());
+                    binds.push(like.clone());
+                    binds.push(like);
+                } else {
+                    where_clauses.push("(h.title LIKE ? OR h.source LIKE ?)".into());
+                    binds.push(like.clone());
+                    binds.push(like);
+                }
+            }
+        }
+        let sql = format!(
+            "SELECT h.article_id, h.title, h.source, h.source_id, h.url, h.published_at,
+                    h.first_read_at, h.read_at, h.read_count, h.char_count, h.has_content,
+                    h.has_cold_html, h.cold_images_json, h.cold_image_bytes, h.cold_pending_images,
+                    h.devices_json, h.week_key
+             FROM read_history h {} {} ORDER BY h.read_at DESC",
+            if join_content {
+                "LEFT JOIN read_history_content c ON c.article_id = h.article_id"
+            } else {
+                ""
+            },
+            if where_clauses.is_empty() {
+                String::new()
+            } else {
+                format!("WHERE {}", where_clauses.join(" AND "))
+            }
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else { return vec![] };
+        let refs: Vec<&dyn rusqlite::ToSql> = binds.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        stmt.query_map(refs.as_slice(), Self::map_history_row)
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn get_history_content(&self, article_id: &str) -> HistoryContentResult {
+        let Ok(conn) = self.conn.lock() else {
+            return HistoryContentResult {
+                item: None,
+                content: None,
+                cold_html: None,
+                cold_images: vec![],
+            };
+        };
+        let row_opt = conn
+            .query_row(
+                "SELECT article_id, title, source, source_id, url, published_at,
+                        first_read_at, read_at, read_count, char_count, has_content,
+                        has_cold_html, cold_images_json, cold_image_bytes, cold_pending_images,
+                        devices_json, week_key
+                 FROM read_history WHERE article_id = ?1",
+                params![article_id],
+                |r| {
+                    let item = Self::map_history_row(r)?;
+                    let imgs_raw: String = r.get::<_, Option<String>>(12)?.unwrap_or_else(|| "[]".into());
+                    Ok((item, Self::parse_cold_images(&imgs_raw)))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten();
+
+        let content = conn
+            .query_row(
+                "SELECT article_id, content_text, image_urls_json, saved_at FROM read_history_content WHERE article_id = ?1",
+                params![article_id],
+                |r| {
+                    let urls_raw: String = r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "[]".into());
+                    Ok(ReadHistoryContent {
+                        article_id: r.get(0)?,
+                        content_text: r.get(1)?,
+                        image_urls: parse_string_vec(&urls_raw),
+                        saved_at: r.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten();
+        drop(conn);
+
+        let (item, cold_images) = match row_opt {
+            Some((it, imgs)) => (Some(it), imgs),
+            None => (None, vec![]),
+        };
+        let cold_html = if item.as_ref().map(|i| i.has_cold_html).unwrap_or(false) {
+            self.read_cold_html(article_id)
+        } else {
+            None
+        };
+        HistoryContentResult {
+            item,
+            content,
+            cold_html,
+            cold_images,
+        }
+    }
+
+    pub fn delete_read_history_item(&self, article_id: &str) -> bool {
+        let deleted = {
+            let Ok(conn) = self.conn.lock() else { return false };
+            let _ = conn.execute("DELETE FROM read_history_content WHERE article_id = ?1", params![article_id]);
+            conn.execute("DELETE FROM read_history WHERE article_id = ?1", params![article_id])
+                .map(|c| c > 0)
+                .unwrap_or(false)
+        };
+        let _ = fs::remove_file(self.cold_html_path(article_id));
+        deleted
     }
 
     pub fn clear_read_history(&self) {
         if let Ok(conn) = self.conn.lock() {
-            let _ = conn.execute("DELETE FROM read_history", []);
+            let _ = conn.execute_batch("DELETE FROM read_history; DELETE FROM read_history_content;");
         }
+        for dir in [&self.cold_articles_dir, &self.cold_images_dir] {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+
+    pub fn export_history_sync_records(
+        &self,
+        week_key: Option<&str>,
+        month_key: Option<&str>,
+        year: Option<&str>,
+        include_content: bool,
+        include_cold_html: bool,
+    ) -> Vec<HistorySyncRecord> {
+        let Ok(conn) = self.conn.lock() else { return vec![] };
+        let mut where_clauses: Vec<String> = Vec::new();
+        let mut binds: Vec<String> = Vec::new();
+        if let Some(wk) = week_key.filter(|s| !s.is_empty()) {
+            where_clauses.push("h.week_key = ?".into());
+            binds.push(wk.to_string());
+        }
+        if let Some(mk) = month_key.filter(|s| !s.is_empty()) {
+            where_clauses.push("substr(h.read_at, 1, 7) = ?".into());
+            binds.push(mk.to_string());
+        }
+        if let Some(yr) = year.filter(|s| !s.is_empty()) {
+            where_clauses.push("substr(h.read_at, 1, 4) = ?".into());
+            binds.push(yr.to_string());
+        }
+        let sql = format!(
+            "SELECT h.article_id, h.title, h.source, h.source_id, h.url, h.published_at,
+                    h.first_read_at, h.read_at, h.read_count, h.char_count, h.has_content,
+                    h.has_cold_html, h.cold_images_json, h.cold_image_bytes, h.cold_pending_images,
+                    h.devices_json, h.week_key, COALESCE(c.content_text, ''), COALESCE(c.image_urls_json, '[]')
+             FROM read_history h
+             LEFT JOIN read_history_content c ON c.article_id = h.article_id
+             {} ORDER BY h.read_at DESC",
+            if where_clauses.is_empty() {
+                String::new()
+            } else {
+                format!("WHERE {}", where_clauses.join(" AND "))
+            }
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else { return vec![] };
+        let refs: Vec<&dyn rusqlite::ToSql> = binds.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        let rows: Vec<(ReadHistoryItem, Vec<ColdImageMeta>, String, Vec<String>)> = stmt
+            .query_map(refs.as_slice(), |r| {
+                let item = Self::map_history_row(r)?;
+                let imgs_raw: String = r.get::<_, Option<String>>(12)?.unwrap_or_else(|| "[]".into());
+                let content_text: String = r.get::<_, Option<String>>(17)?.unwrap_or_default();
+                let urls_raw: String = r.get::<_, Option<String>>(18)?.unwrap_or_else(|| "[]".into());
+                Ok((item, Self::parse_cold_images(&imgs_raw), content_text, parse_string_vec(&urls_raw)))
+            })
+            .map(|r| r.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+        drop(stmt);
+        drop(conn);
+
+        rows.into_iter()
+            .map(|(item, cold_imgs, content_text, image_urls)| {
+                let cold_html = if include_cold_html && item.has_cold_html {
+                    self.read_cold_html(&item.article_id)
+                } else {
+                    None
+                };
+                HistorySyncRecord {
+                    article_id: item.article_id,
+                    title: item.title,
+                    source_id: item.source_id,
+                    source: item.source,
+                    url: item.url,
+                    published_at: item.published_at,
+                    first_read_at: item.first_read_at,
+                    last_read_at: item.last_read_at,
+                    read_count: item.read_count,
+                    char_count: item.char_count,
+                    devices: item.devices,
+                    content_text: if include_content { content_text } else { String::new() },
+                    image_urls,
+                    cold_pending_images: Some(item.cold_pending_images),
+                    cold_html,
+                    cold_images: Some(cold_imgs),
+                }
+            })
+            .collect()
+    }
+
+    pub fn merge_history_sync_records(&self, records: &[HistorySyncRecord], replace: bool) -> (usize, usize) {
+        if replace {
+            self.clear_read_history();
+        }
+        let mut merged_count = 0usize;
+        let mut content_count = 0usize;
+        let now = now_iso();
+
+        for rec in records {
+            if rec.article_id.is_empty() {
+                continue;
+            }
+            if let Some(ref html) = rec.cold_html {
+                if !html.is_empty() {
+                    self.write_cold_html(&rec.article_id, html);
+                }
+            }
+            let Ok(conn) = self.conn.lock() else { continue };
+            let existing: Option<(String, String, String, String, String, String, String, i64, i64, i64, String, i64, String)> = conn
+                .query_row(
+                    "SELECT title, source, source_id, url, published_at, first_read_at, read_at,
+                            read_count, char_count, has_cold_html, cold_images_json, cold_pending_images, devices_json
+                     FROM read_history WHERE article_id = ?1",
+                    params![&rec.article_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                            r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                            r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                            r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                            r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                            r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                            r.get::<_, Option<i64>>(7)?.unwrap_or(1),
+                            r.get::<_, Option<i64>>(8)?.unwrap_or(0),
+                            r.get::<_, Option<i64>>(9)?.unwrap_or(0),
+                            r.get::<_, Option<String>>(10)?.unwrap_or_else(|| "[]".into()),
+                            r.get::<_, Option<i64>>(11)?.unwrap_or(0),
+                            r.get::<_, Option<String>>(12)?.unwrap_or_else(|| "[]".into()),
+                        ))
+                    },
+                )
+                .optional()
+                .ok()
+                .flatten();
+
+            let existing_c: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT content_text, image_urls_json FROM read_history_content WHERE article_id = ?1",
+                    params![&rec.article_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .ok()
+                .flatten();
+
+            let (
+                prev_title,
+                prev_source,
+                prev_sid,
+                prev_url,
+                prev_pub,
+                prev_first,
+                prev_last,
+                prev_cnt,
+                prev_chars,
+                prev_cold_html,
+                prev_imgs_raw,
+                prev_pending,
+                prev_devs_raw,
+            ) = existing.unwrap_or_else(|| {
+                (
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    1,
+                    0,
+                    0,
+                    "[]".into(),
+                    0,
+                    "[]".into(),
+                )
+            });
+
+            let last_read_at = if prev_last.is_empty() || (!rec.last_read_at.is_empty() && rec.last_read_at > prev_last) {
+                if !rec.last_read_at.is_empty() {
+                    rec.last_read_at.clone()
+                } else if !prev_last.is_empty() {
+                    prev_last.clone()
+                } else {
+                    now.clone()
+                }
+            } else {
+                prev_last.clone()
+            };
+            let first_read_at = if prev_first.is_empty() || (!rec.first_read_at.is_empty() && rec.first_read_at < prev_first) {
+                if !rec.first_read_at.is_empty() {
+                    rec.first_read_at.clone()
+                } else if !rec.last_read_at.is_empty() {
+                    rec.last_read_at.clone()
+                } else if !prev_first.is_empty() {
+                    prev_first.clone()
+                } else {
+                    now.clone()
+                }
+            } else {
+                prev_first.clone()
+            };
+
+            let (prev_text, prev_urls_raw) = existing_c.unwrap_or_else(|| (String::new(), "[]".into()));
+            let merged_text = if rec.content_text.len() >= prev_text.len() {
+                rec.content_text.clone()
+            } else {
+                prev_text
+            };
+            let mut url_list = parse_string_vec(&prev_urls_raw);
+            url_list.extend(rec.image_urls.iter().cloned());
+            let merged_urls = dedupe_strings(&url_list);
+
+            if !merged_text.is_empty() || !merged_urls.is_empty() {
+                let _ = conn.execute(
+                    "INSERT INTO read_history_content(article_id, content_text, image_urls_json, saved_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(article_id) DO UPDATE SET
+                       content_text = excluded.content_text,
+                       image_urls_json = excluded.image_urls_json,
+                       saved_at = excluded.saved_at",
+                    params![
+                        &rec.article_id,
+                        &merged_text,
+                        serde_json::to_string(&merged_urls).unwrap_or_else(|_| "[]".into()),
+                        &now
+                    ],
+                );
+                if !merged_text.is_empty() {
+                    content_count += 1;
+                }
+            }
+
+            let mut img_map: HashMap<String, ColdImageMeta> = HashMap::new();
+            for img in Self::parse_cold_images(&prev_imgs_raw) {
+                if !img.sha1.is_empty() {
+                    img_map.insert(img.sha1.clone(), img);
+                }
+            }
+            if let Some(ref incoming_imgs) = rec.cold_images {
+                for img in incoming_imgs {
+                    if !img.sha1.is_empty() {
+                        img_map.insert(img.sha1.clone(), img.clone());
+                    }
+                }
+            }
+            let merged_imgs: Vec<ColdImageMeta> = img_map.into_values().collect();
+            let cold_image_bytes: i64 = merged_imgs.iter().map(|i| i.bytes).sum();
+
+            let mut devs = parse_string_vec(&prev_devs_raw);
+            for d in &rec.devices {
+                if !d.is_empty() && !devs.iter().any(|x| x == d) {
+                    devs.push(d.clone());
+                }
+            }
+
+            let has_cold_html = if rec.cold_html.as_deref().map(|s| !s.is_empty()).unwrap_or(false) || prev_cold_html > 0 {
+                1i64
+            } else {
+                0i64
+            };
+            let cold_pending = if !merged_imgs.is_empty() {
+                0i64
+            } else if let Some(p) = rec.cold_pending_images {
+                if p { 1 } else { 0 }
+            } else {
+                prev_pending
+            };
+            let non_ws_chars = merged_text.chars().filter(|c| !c.is_whitespace()).count() as i64;
+            let char_count = rec.char_count.max(prev_chars).max(non_ws_chars);
+            let has_content = if !merged_text.is_empty() { 1i64 } else { 0i64 };
+            let week_key = compute_iso_week_key(&last_read_at);
+
+            let _ = conn.execute(
+                "INSERT INTO read_history(
+                   article_id, title, source, source_id, url, published_at,
+                   first_read_at, read_at, read_count, char_count, has_content,
+                   has_cold_html, cold_images_json, cold_image_bytes, cold_pending_images,
+                   devices_json, week_key
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                 ON CONFLICT(article_id) DO UPDATE SET
+                   title = CASE WHEN excluded.title != '' THEN excluded.title ELSE read_history.title END,
+                   source = CASE WHEN excluded.source != '' THEN excluded.source ELSE read_history.source END,
+                   source_id = CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE read_history.source_id END,
+                   url = CASE WHEN excluded.url != '' THEN excluded.url ELSE read_history.url END,
+                   published_at = CASE WHEN excluded.published_at != '' THEN excluded.published_at ELSE read_history.published_at END,
+                   first_read_at = excluded.first_read_at,
+                   read_at = excluded.read_at,
+                   read_count = excluded.read_count,
+                   char_count = excluded.char_count,
+                   has_content = excluded.has_content,
+                   has_cold_html = excluded.has_cold_html,
+                   cold_images_json = excluded.cold_images_json,
+                   cold_image_bytes = excluded.cold_image_bytes,
+                   cold_pending_images = excluded.cold_pending_images,
+                   devices_json = excluded.devices_json,
+                   week_key = excluded.week_key",
+                params![
+                    &rec.article_id,
+                    if !rec.title.is_empty() { &rec.title } else { &prev_title },
+                    if !rec.source.is_empty() { &rec.source } else { &prev_source },
+                    if !rec.source_id.is_empty() { &rec.source_id } else { &prev_sid },
+                    if !rec.url.is_empty() { &rec.url } else { &prev_url },
+                    if !rec.published_at.is_empty() { &rec.published_at } else { &prev_pub },
+                    &first_read_at,
+                    &last_read_at,
+                    rec.read_count.max(prev_cnt).max(1),
+                    char_count,
+                    has_content,
+                    has_cold_html,
+                    serde_json::to_string(&merged_imgs).unwrap_or_else(|_| "[]".into()),
+                    cold_image_bytes,
+                    cold_pending,
+                    serde_json::to_string(&devs).unwrap_or_else(|_| "[]".into()),
+                    &week_key
+                ],
+            );
+            merged_count += 1;
+        }
+        (merged_count, content_count)
+    }
+
+    pub fn list_cold_weeks(&self) -> Vec<ColdWeekSummary> {
+        let Ok(conn) = self.conn.lock() else { return vec![] };
+        let rows: Vec<(String, String, i64, String, i64, String)> = conn
+            .prepare("SELECT week_key, read_at, has_cold_html, cold_images_json, cold_pending_images, devices_json FROM read_history ORDER BY read_at DESC")
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                        r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                        r.get::<_, Option<String>>(3)?.unwrap_or_else(|| "[]".into()),
+                        r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                        r.get::<_, Option<String>>(5)?.unwrap_or_else(|| "[]".into()),
+                    ))
+                })
+                .ok()
+                .map(|r| r.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
+
+        let archives: HashMap<String, (String, String, String)> = conn
+            .prepare("SELECT week_key, filename, archive_path, archived_at FROM cold_archives")
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        (r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?),
+                    ))
+                })
+                .ok()
+                .map(|r| r.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
+
+        struct Acc {
+            article_count: i64,
+            cold_html_count: i64,
+            pending_image_articles: i64,
+            img_map: HashMap<String, i64>,
+            devices: HashMap<String, i64>,
+        }
+        let mut week_map: HashMap<String, Acc> = HashMap::new();
+
+        for (wk_raw, read_at, has_html, imgs_raw, pending, devs_raw) in rows {
+            let wk = if wk_raw.is_empty() { compute_iso_week_key(&read_at) } else { wk_raw };
+            let e = week_map.entry(wk).or_insert_with(|| Acc {
+                article_count: 0,
+                cold_html_count: 0,
+                pending_image_articles: 0,
+                img_map: HashMap::new(),
+                devices: HashMap::new(),
+            });
+            e.article_count += 1;
+            if has_html > 0 {
+                e.cold_html_count += 1;
+            }
+            if pending > 0 {
+                e.pending_image_articles += 1;
+            }
+            for img in Self::parse_cold_images(&imgs_raw) {
+                if !img.sha1.is_empty() {
+                    e.img_map.entry(img.sha1).or_insert(img.bytes);
+                }
+            }
+            for d in parse_string_vec(&devs_raw) {
+                *e.devices.entry(d).or_insert(0) += 1;
+            }
+        }
+
+        let mut list: Vec<ColdWeekSummary> = week_map
+            .into_iter()
+            .map(|(week_key, e)| {
+                let staging_bytes: i64 = e.img_map.values().sum();
+                let arch = archives.get(&week_key);
+                ColdWeekSummary {
+                    date_range: format_week_date_range(&week_key),
+                    week_key,
+                    article_count: e.article_count,
+                    cold_html_count: e.cold_html_count,
+                    pending_image_articles: e.pending_image_articles,
+                    image_count: e.img_map.len() as i64,
+                    staging_bytes,
+                    devices: e.devices,
+                    archived_at: arch.map(|a| a.2.clone()),
+                    archive_filename: arch.map(|a| a.0.clone()),
+                    archive_path: arch.map(|a| a.1.clone()),
+                }
+            })
+            .collect();
+        list.sort_by(|a, b| b.week_key.cmp(&a.week_key));
+        list
+    }
+
+    pub fn save_cold_archive_record(
+        &self,
+        week_key: &str,
+        article_count: i64,
+        image_count: i64,
+        archive_bytes: i64,
+        filename: &str,
+        archive_path: &str,
+    ) {
+        if let Ok(conn) = self.conn.lock() {
+            let now = now_iso();
+            let _ = conn.execute(
+                "INSERT INTO cold_archives(week_key, article_count, image_count, archive_bytes, filename, archive_path, archived_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(week_key) DO UPDATE SET
+                   article_count = excluded.article_count,
+                   image_count = excluded.image_count,
+                   archive_bytes = excluded.archive_bytes,
+                   filename = excluded.filename,
+                   archive_path = excluded.archive_path,
+                   archived_at = excluded.archived_at",
+                params![week_key, article_count, image_count, archive_bytes, filename, archive_path, &now],
+            );
+        }
+    }
+
+    pub fn get_cold_archive_record(&self, week_key: &str) -> Option<(String, String, String)> {
+        let Ok(conn) = self.conn.lock() else { return None };
+        conn.query_row(
+            "SELECT filename, archive_path, archived_at FROM cold_archives WHERE week_key = ?1",
+            params![week_key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn clean_week_cold_staging(&self, week_key: &str) -> (i64, usize) {
+        let mut keep_hashes: HashSet<String> = HashSet::new();
+        let mut candidate_del: HashMap<String, (String, i64)> = HashMap::new();
+        let mut cleared_articles = 0usize;
+        let mut to_remove_html: Vec<String> = Vec::new();
+
+        {
+            let Ok(conn) = self.conn.lock() else { return (0, 0) };
+            let rows: Vec<(String, String, i64, String)> = conn
+                .prepare("SELECT article_id, week_key, has_cold_html, cold_images_json FROM read_history")
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                            r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                            r.get::<_, Option<String>>(3)?.unwrap_or_else(|| "[]".into()),
+                        ))
+                    })
+                    .ok()
+                    .map(|r| r.filter_map(Result::ok).collect())
+                })
+                .unwrap_or_default();
+
+            for (aid, wk, has_html, imgs_raw) in rows {
+                let imgs = Self::parse_cold_images(&imgs_raw);
+                if wk == week_key {
+                    if has_html > 0 || !imgs.is_empty() {
+                        cleared_articles += 1;
+                        for img in imgs {
+                            if !img.sha1.is_empty() {
+                                candidate_del.insert(img.sha1, (img.ext, img.bytes));
+                            }
+                        }
+                        let _ = conn.execute(
+                            "UPDATE read_history SET has_cold_html = 0, cold_images_json = '[]', cold_image_bytes = 0 WHERE article_id = ?1",
+                            params![&aid],
+                        );
+                        to_remove_html.push(aid);
+                    }
+                } else {
+                    for img in imgs {
+                        if !img.sha1.is_empty() {
+                            keep_hashes.insert(img.sha1);
+                        }
+                    }
+                }
+            }
+        }
+
+        for aid in to_remove_html {
+            let _ = fs::remove_file(self.cold_html_path(&aid));
+        }
+        let mut freed_bytes = 0i64;
+        for (sha1, (ext, bytes)) in candidate_del {
+            if !keep_hashes.contains(&sha1) {
+                freed_bytes += bytes;
+                let _ = fs::remove_file(self.cold_image_path(&sha1, &ext));
+            }
+        }
+        (freed_bytes, cleared_articles)
+    }
+
+    pub fn get_cold_staging_stats(&self) -> ColdStagingStats {
+        let (article_count, content_count) = self
+            .conn
+            .lock()
+            .ok()
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN has_content > 0 THEN 1 ELSE 0 END), 0) FROM read_history",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)? as usize, r.get::<_, i64>(1)? as usize)),
+                )
+                .ok()
+            })
+            .unwrap_or((0, 0));
+
+        let mut html_count = 0usize;
+        let mut image_count = 0usize;
+        let mut total_bytes = 0i64;
+        if let Ok(entries) = fs::read_dir(&self.cold_articles_dir) {
+            for e in entries.flatten() {
+                if let Ok(meta) = e.metadata() {
+                    if meta.is_file() {
+                        html_count += 1;
+                        total_bytes += meta.len() as i64;
+                    }
+                }
+            }
+        }
+        if let Ok(entries) = fs::read_dir(&self.cold_images_dir) {
+            for e in entries.flatten() {
+                if let Ok(meta) = e.metadata() {
+                    if meta.is_file() {
+                        image_count += 1;
+                        total_bytes += meta.len() as i64;
+                    }
+                }
+            }
+        }
+        ColdStagingStats {
+            html_count,
+            image_count,
+            total_bytes,
+            article_count,
+            content_count,
+        }
+    }
+
+    pub fn get_existing_history_diff_index(&self) -> (HashMap<String, (bool, bool, String)>, HashSet<String>) {
+        let mut articles = HashMap::new();
+        if let Ok(conn) = self.conn.lock() {
+            if let Ok(mut stmt) = conn.prepare("SELECT article_id, has_content, has_cold_html, read_at FROM read_history") {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<i64>>(1)?.unwrap_or(0) > 0,
+                        r.get::<_, Option<i64>>(2)?.unwrap_or(0) > 0,
+                        r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    ))
+                }) {
+                    for (id, hc, hch, rat) in rows.flatten() {
+                        articles.insert(id, (hc, hch, rat));
+                    }
+                }
+            }
+        }
+        (articles, self.list_cold_image_hashes())
     }
 
     // ---------- Favorite Folders ----------
@@ -1423,21 +2647,34 @@ impl AppDatabase {
                     read_history: vec![],
                 };
             };
-            conn.prepare("SELECT article_id, title, source, read_at FROM read_history ORDER BY read_at DESC")
-                .ok()
-                .and_then(|mut s| {
-                    s.query_map([], |r| {
-                        Ok(BackupReadHistory {
-                            article_id: r.get(0)?,
-                            title: r.get(1)?,
-                            source: r.get(2)?,
-                            read_at: r.get(3)?,
-                        })
+            conn.prepare(
+                "SELECT article_id, title, source, source_id, url, published_at, first_read_at, read_at, read_count, devices_json
+                 FROM read_history ORDER BY read_at DESC",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    let read_at: String = r.get(7)?;
+                    let first_raw: String = r.get::<_, Option<String>>(6)?.unwrap_or_default();
+                    let devs_raw: String = r.get::<_, Option<String>>(9)?.unwrap_or_else(|| "[]".into());
+                    Ok(BackupReadHistory {
+                        article_id: r.get(0)?,
+                        title: r.get(1)?,
+                        source: r.get(2)?,
+                        source_id: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                        url: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                        published_at: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                        first_read_at: if first_raw.is_empty() { read_at.clone() } else { first_raw },
+                        last_read_at: read_at.clone(),
+                        read_count: r.get::<_, Option<i64>>(8)?.unwrap_or(1),
+                        devices: parse_string_vec(&devs_raw),
+                        read_at,
                     })
-                    .ok()
-                    .map(|rows| rows.filter_map(Result::ok).collect())
                 })
-                .unwrap_or_default()
+                .ok()
+                .map(|rows| rows.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default()
         };
 
         BackupPayload {
@@ -1649,14 +2886,45 @@ impl AppDatabase {
             if r.article_id.is_empty() {
                 continue;
             }
+            let read_at = if !r.last_read_at.is_empty() {
+                r.last_read_at.clone()
+            } else if !r.read_at.is_empty() {
+                r.read_at.clone()
+            } else {
+                now.clone()
+            };
+            let first_read_at = if !r.first_read_at.is_empty() {
+                r.first_read_at.clone()
+            } else {
+                read_at.clone()
+            };
+            let wk = compute_iso_week_key(&read_at);
             tx.execute(
-                "INSERT INTO read_history(article_id, title, source, read_at) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(article_id) DO UPDATE SET read_at = excluded.read_at",
+                "INSERT INTO read_history(
+                   article_id, title, source, source_id, url, published_at,
+                   first_read_at, read_at, read_count, devices_json, week_key
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(article_id) DO UPDATE SET
+                   title = CASE WHEN excluded.title != '' THEN excluded.title ELSE read_history.title END,
+                   source = CASE WHEN excluded.source != '' THEN excluded.source ELSE read_history.source END,
+                   source_id = CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE read_history.source_id END,
+                   url = CASE WHEN excluded.url != '' THEN excluded.url ELSE read_history.url END,
+                   published_at = CASE WHEN excluded.published_at != '' THEN excluded.published_at ELSE read_history.published_at END,
+                   read_at = CASE WHEN excluded.read_at > read_history.read_at THEN excluded.read_at ELSE read_history.read_at END,
+                   first_read_at = CASE WHEN read_history.first_read_at = '' OR excluded.first_read_at < read_history.first_read_at THEN excluded.first_read_at ELSE read_history.first_read_at END,
+                   read_count = MAX(read_history.read_count, excluded.read_count)",
                 params![
                     r.article_id,
                     r.title,
                     r.source,
-                    if r.read_at.is_empty() { &now } else { &r.read_at }
+                    r.source_id,
+                    r.url,
+                    r.published_at,
+                    first_read_at,
+                    read_at,
+                    r.read_count.max(1),
+                    serde_json::to_string(&r.devices).unwrap_or_else(|_| "[]".into()),
+                    wk
                 ],
             )
             .map_err(|e| e.to_string())?;

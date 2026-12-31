@@ -274,7 +274,139 @@ pub struct BackupReadHistory {
     #[serde(default)]
     pub source: String,
     #[serde(default)]
+    pub source_id: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub published_at: String,
+    #[serde(default)]
+    pub first_read_at: String,
+    #[serde(default)]
+    pub last_read_at: String,
+    #[serde(default)]
+    pub read_count: i64,
+    #[serde(default)]
+    pub devices: Vec<String>,
+    #[serde(default)]
     pub read_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColdImageMeta {
+    pub sha1: String,
+    pub ext: String,
+    #[serde(default)]
+    pub original_url: String,
+    #[serde(default)]
+    pub bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadHistoryItem {
+    pub article_id: String,
+    pub title: String,
+    pub source_id: String,
+    pub source: String,
+    pub url: String,
+    pub published_at: String,
+    pub first_read_at: String,
+    pub last_read_at: String,
+    pub read_at: String,
+    pub read_count: i64,
+    pub char_count: i64,
+    pub has_content: bool,
+    pub has_cold_html: bool,
+    pub cold_image_count: i64,
+    pub cold_image_bytes: i64,
+    pub cold_pending_images: bool,
+    pub devices: Vec<String>,
+    pub week_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadHistoryContent {
+    pub article_id: String,
+    pub content_text: String,
+    pub image_urls: Vec<String>,
+    pub saved_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistorySyncRecord {
+    pub article_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub source_id: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub published_at: String,
+    #[serde(default)]
+    pub first_read_at: String,
+    #[serde(default)]
+    pub last_read_at: String,
+    #[serde(default)]
+    pub read_count: i64,
+    #[serde(default)]
+    pub char_count: i64,
+    #[serde(default)]
+    pub devices: Vec<String>,
+    #[serde(default)]
+    pub content_text: String,
+    #[serde(default)]
+    pub image_urls: Vec<String>,
+    #[serde(default)]
+    pub cold_pending_images: Option<bool>,
+    #[serde(default)]
+    pub cold_html: Option<String>,
+    #[serde(default)]
+    pub cold_images: Option<Vec<ColdImageMeta>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColdWeekSummary {
+    pub week_key: String,
+    pub date_range: String,
+    pub article_count: i64,
+    pub cold_html_count: i64,
+    pub pending_image_articles: i64,
+    pub image_count: i64,
+    pub staging_bytes: i64,
+    pub devices: std::collections::HashMap<String, i64>,
+    pub archived_at: Option<String>,
+    pub archive_filename: Option<String>,
+    pub archive_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanSyncStatus {
+    pub running: bool,
+    pub port: u16,
+    pub pin: String,
+    pub addresses: Vec<String>,
+    pub received_articles: usize,
+    pub received_images: usize,
+    pub last_client_platform: Option<String>,
+    pub last_sync_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColdStagingStats {
+    pub html_count: usize,
+    pub image_count: usize,
+    pub total_bytes: i64,
+    pub article_count: usize,
+    pub content_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

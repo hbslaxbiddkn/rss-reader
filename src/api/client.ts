@@ -1,15 +1,20 @@
 import { Capacitor } from '@capacitor/core';
 import type {
   ArticleDetail,
+  ColdStagingStats,
+  ColdWeekSummary,
   DownloadFolder,
   DownloadJob,
   FavoriteArticle,
   FavoriteFolder,
   FeedItem,
+  LanSyncStatus,
   MediaSource,
   NewsGroup,
   OfflineArticleSummary,
   OfflineGroupSummary,
+  ReadHistoryContent,
+  ReadHistoryItem,
   SavedDownloadArticleSummary,
 } from '../types';
 import { nativeDriver } from './nativeDriver';
@@ -143,10 +148,108 @@ const webApi = {
     return apiJson<{ ok: true; item: ArticleDetail }>(`/api/articles/${encodeURIComponent(articleId)}${suffix}`);
   },
 
-  getReadHistory: () => apiJson<{ ok: true; ids: string[] }>('/api/read-history'),
-  markRead: (payload: { articleId: string; title: string; source: string }) =>
-    apiJson<{ ok: true }>('/api/read-history', { method: 'POST', body: JSON.stringify(payload) }),
+  getReadHistory: (opts?: {
+    full?: boolean;
+    q?: string;
+    fulltext?: boolean;
+    sourceId?: string;
+    weekKey?: string;
+    monthKey?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (opts?.full) qs.set('full', '1');
+    if (opts?.q) qs.set('q', opts.q);
+    if (opts?.fulltext) qs.set('fulltext', '1');
+    if (opts?.sourceId) qs.set('sourceId', opts.sourceId);
+    if (opts?.weekKey) qs.set('weekKey', opts.weekKey);
+    if (opts?.monthKey) qs.set('monthKey', opts.monthKey);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiJson<{ ok: true; ids: string[]; items?: ReadHistoryItem[] }>(`/api/read-history${suffix}`);
+  },
+  markRead: (payload: {
+    articleId: string;
+    title: string;
+    source: string;
+    sourceId?: string;
+    url?: string;
+    publishedAt?: string;
+  }) => apiJson<{ ok: true }>('/api/read-history', { method: 'POST', body: JSON.stringify(payload) }),
+  saveHistorySnapshot: (payload: {
+    articleId: string;
+    title: string;
+    sourceId?: string;
+    source: string;
+    url?: string;
+    publishedAt?: string;
+    contentText?: string;
+    imageUrls?: string[];
+    charCount?: number;
+    rawHtml?: string;
+    saveColdImages?: boolean;
+  }) => apiJson<{ ok: true }>('/api/read-history/snapshot', { method: 'POST', body: JSON.stringify(payload) }),
+  getHistoryContent: (articleId: string) =>
+    apiJson<{
+      ok: true;
+      item: ReadHistoryItem | null;
+      content: ReadHistoryContent | null;
+      coldHtml: string | null;
+    }>(`/api/read-history/${encodeURIComponent(articleId)}/content`),
+  deleteReadHistoryItem: (articleId: string) =>
+    apiJson<{ ok: boolean }>(`/api/read-history/${encodeURIComponent(articleId)}`, { method: 'DELETE' }),
   clearReadHistory: () => apiJson<{ ok: true }>('/api/read-history', { method: 'DELETE' }),
+  importHistoryJsonl: (text: string, mode: 'merge' | 'replace' = 'merge') =>
+    apiJson<{ ok: true; mergedCount: number; contentCount: number; mode: string }>('/api/read-history/import/jsonl', {
+      method: 'POST',
+      body: JSON.stringify({ text, mode }),
+    }),
+  importColdBundleFile: async (file: File, mode: 'merge' | 'replace' = 'merge') => {
+    const buf = await file.arrayBuffer();
+    const res = await fetch(`/api/read-history/import/cold-bundle?mode=${encodeURIComponent(mode)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: buf,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.ok === false) {
+      throw new Error(data?.error || `导入失败 (HTTP ${res.status})`);
+    }
+    return data as { ok: true; mergedCount: number; contentCount: number; importedImages: number; mode: string };
+  },
+  getColdStagingStats: () => apiJson<{ ok: true; stats: ColdStagingStats }>('/api/read-history/cold/stats'),
+  listColdWeeks: () =>
+    apiJson<{ ok: true; items: ColdWeekSummary[]; archiveDir?: string }>('/api/read-history/cold/weeks'),
+  backfillWeekImages: (weekKey: string) =>
+    apiJson<{ ok: true; weekKey: string; processedArticles: number; downloadedImages: number; failedImages: number }>(
+      `/api/read-history/cold/weeks/${encodeURIComponent(weekKey)}/backfill`,
+      { method: 'POST' }
+    ),
+  archiveColdWeek: (weekKey: string, opts?: { excludeArticleIds?: string[]; cleanStagingAfter?: boolean }) =>
+    apiJson<{
+      ok: true;
+      filename: string;
+      archivePath: string;
+      articleCount: number;
+      imageCount: number;
+      archiveBytes: number;
+      cleaned?: { freedBytes: number; clearedArticles: number };
+    }>(`/api/read-history/cold/weeks/${encodeURIComponent(weekKey)}/archive`, {
+      method: 'POST',
+      body: JSON.stringify(opts || {}),
+    }),
+  cleanWeekColdStaging: (weekKey: string) =>
+    apiJson<{ ok: true; weekKey: string; freedBytes: number; clearedArticles: number }>(
+      `/api/read-history/cold/weeks/${encodeURIComponent(weekKey)}/staging`,
+      { method: 'DELETE' }
+    ),
+  openColdArchiveDir: () => apiJson<{ ok: true; path: string }>('/api/read-history/cold/open-dir', { method: 'POST' }),
+  getLanSyncStatus: () => apiJson<{ ok: true; status: LanSyncStatus }>('/api/read-history/lan-sync/status'),
+  startLanSync: (port?: number) =>
+    apiJson<{ ok: true; status: LanSyncStatus }>('/api/read-history/lan-sync/start', {
+      method: 'POST',
+      body: JSON.stringify({ port: port || 13457 }),
+    }),
+  stopLanSync: () =>
+    apiJson<{ ok: true; status: LanSyncStatus }>('/api/read-history/lan-sync/stop', { method: 'POST' }),
 
   getFavoriteFolders: () => apiJson<{ ok: true; items: FavoriteFolder[] }>('/api/favorites/folders'),
   createFavoriteFolder: (name: string, color?: string) =>
@@ -336,10 +439,82 @@ export const api = {
   getArticle: (articleId: string, opts?: { offline?: boolean; groupId?: string }) =>
     isNativeApp() ? nativeDriver.getArticle(articleId, opts) : webApi.getArticle(articleId, opts),
 
-  getReadHistory: () => (isNativeApp() ? nativeDriver.getReadHistory() : webApi.getReadHistory()),
-  markRead: (payload: { articleId: string; title: string; source: string }) =>
-    isNativeApp() ? nativeDriver.markRead(payload) : webApi.markRead(payload),
+  getReadHistory: (opts?: {
+    full?: boolean;
+    q?: string;
+    fulltext?: boolean;
+    sourceId?: string;
+    weekKey?: string;
+    monthKey?: string;
+  }) => (isNativeApp() ? nativeDriver.getReadHistory(opts) : webApi.getReadHistory(opts)),
+  markRead: (payload: {
+    articleId: string;
+    title: string;
+    source: string;
+    sourceId?: string;
+    url?: string;
+    publishedAt?: string;
+  }) => (isNativeApp() ? nativeDriver.markRead(payload) : webApi.markRead(payload)),
+  saveHistorySnapshot: (payload: {
+    articleId: string;
+    title: string;
+    sourceId?: string;
+    source: string;
+    url?: string;
+    publishedAt?: string;
+    contentText?: string;
+    imageUrls?: string[];
+    charCount?: number;
+    rawHtml?: string;
+    saveColdImages?: boolean;
+  }) => (isNativeApp() ? nativeDriver.saveHistorySnapshot(payload) : webApi.saveHistorySnapshot(payload)),
+  getHistoryContent: (articleId: string) =>
+    isNativeApp() ? nativeDriver.getHistoryContent(articleId) : webApi.getHistoryContent(articleId),
+  deleteReadHistoryItem: (articleId: string) =>
+    isNativeApp() ? nativeDriver.deleteReadHistoryItem(articleId) : webApi.deleteReadHistoryItem(articleId),
   clearReadHistory: () => (isNativeApp() ? nativeDriver.clearReadHistory() : webApi.clearReadHistory()),
+  exportHistoryJsonl: async (opts?: { weekKey?: string; monthKey?: string; year?: string }): Promise<string | void> => {
+    if (isNativeApp()) {
+      return nativeDriver.exportHistoryJsonlFile(opts);
+    }
+    const qs = new URLSearchParams();
+    if (opts?.weekKey) qs.set('weekKey', opts.weekKey);
+    if (opts?.monthKey) qs.set('monthKey', opts.monthKey);
+    if (opts?.year) qs.set('year', opts.year);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    triggerBrowserDownload(`/api/read-history/export/jsonl${suffix}`);
+  },
+  importHistoryJsonl: (text: string, mode: 'merge' | 'replace' = 'merge') =>
+    isNativeApp() ? nativeDriver.importHistoryJsonl(text, mode) : webApi.importHistoryJsonl(text, mode),
+  exportColdBundle: async (weekKey?: string): Promise<string | void> => {
+    if (isNativeApp()) {
+      return nativeDriver.exportColdBundleFile(weekKey);
+    }
+    const qs = weekKey ? `?weekKey=${encodeURIComponent(weekKey)}` : '';
+    triggerBrowserDownload(`/api/read-history/export/cold-bundle${qs}`);
+  },
+  importColdBundleFile: (file: File, mode: 'merge' | 'replace' = 'merge') =>
+    isNativeApp() ? nativeDriver.importColdBundleFile(file, mode) : webApi.importColdBundleFile(file, mode),
+  getColdStagingStats: () =>
+    isNativeApp() ? nativeDriver.getColdStagingStats() : webApi.getColdStagingStats(),
+  clearColdStaging: (articleIds?: string[]) =>
+    isNativeApp()
+      ? nativeDriver.clearColdStaging(articleIds)
+      : Promise.resolve({ ok: true as const, freedBytes: 0, clearedArticles: 0 }),
+  listColdWeeks: () => (isNativeApp() ? nativeDriver.listColdWeeks() : webApi.listColdWeeks()),
+  backfillWeekImages: (weekKey: string) => webApi.backfillWeekImages(weekKey),
+  archiveColdWeek: (weekKey: string, opts?: { excludeArticleIds?: string[]; cleanStagingAfter?: boolean }) =>
+    webApi.archiveColdWeek(weekKey, opts),
+  downloadColdWeekArchive: (weekKey: string) => {
+    triggerBrowserDownload(`/api/read-history/cold/weeks/${encodeURIComponent(weekKey)}/download`);
+  },
+  cleanWeekColdStaging: (weekKey: string) => webApi.cleanWeekColdStaging(weekKey),
+  openColdArchiveDir: () => webApi.openColdArchiveDir(),
+  getLanSyncStatus: () => webApi.getLanSyncStatus(),
+  startLanSync: (port?: number) => webApi.startLanSync(port),
+  stopLanSync: () => webApi.stopLanSync(),
+  syncToLanPc: (opts: { baseUrl: string; pin: string; onProgress?: (msg: string, pct: number) => void }) =>
+    nativeDriver.syncToLanPc(opts),
 
   getFavoriteFolders: () => (isNativeApp() ? nativeDriver.getFavoriteFolders() : webApi.getFavoriteFolders()),
   createFavoriteFolder: (name: string, color?: string) =>

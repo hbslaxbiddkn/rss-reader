@@ -4,19 +4,53 @@ import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   BackupPayload,
+  ColdImageMeta,
+  ColdStagingStats,
+  ColdWeekSummary,
   CustomRssItemRow,
   CustomRssSourceRow,
   DownloadFolder,
   FavoriteArticle,
   FavoriteArticleFull,
   FavoriteFolder,
+  HistorySyncRecord,
   OfflineArticleFull,
   OfflineArticleSummary,
   OfflineAsset,
   OfflineGroupSummary,
+  ReadHistoryContent,
+  ReadHistoryItem,
   SavedDownloadArticleFull,
   SavedDownloadArticleSummary,
 } from './types.js';
+
+function computeIsoWeekKey(iso: string): string {
+  const raw = new Date(iso);
+  const d = Number.isNaN(raw.getTime()) ? new Date() : new Date(raw.getFullYear(), raw.getMonth(), raw.getDate());
+  const day = d.getDay() || 7;
+  d.setDate(d.getDate() + 4 - day);
+  const yearStart = new Date(d.getFullYear(), 0, 1);
+  const weekNo = Math.ceil(((d.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+  return `${d.getFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+function formatWeekDateRange(weekKey: string): string {
+  const m = /^(\d{4})-W(\d{2})$/.exec(weekKey);
+  if (!m) return weekKey;
+  const year = Number(m[1]);
+  const week = Number(m[2]);
+  const jan4 = new Date(year, 0, 4);
+  const jan4Day = jan4.getDay() || 7;
+  const monday = new Date(year, 0, 4 - jan4Day + 1 + (week - 1) * 7);
+  const sunday = new Date(monday);
+  sunday.setDate(monday.getDate() + 6);
+  const fmt = (dt: Date) => `${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+  return `${fmt(monday)} ~ ${fmt(sunday)}`;
+}
+
+function sha1Hex(input: string): string {
+  return crypto.createHash('sha1').update(input).digest('hex');
+}
 
 export interface CustomGroupRow {
   id: string;
@@ -44,16 +78,25 @@ export interface OfficialGroupOverrideRow {
 export class AppDatabase {
   readonly dataDir: string;
   readonly mediaDir: string;
+  readonly coldArticlesDir: string;
+  readonly coldImagesDir: string;
+  readonly coldArchivesDir: string;
   readonly dbPath: string;
   private db: DatabaseSync;
 
   constructor(dataDir?: string) {
     this.dataDir = path.resolve(dataDir || process.env.RSSREADER_DATA_DIR || path.join(process.cwd(), 'data'));
     this.mediaDir = path.join(this.dataDir, 'media');
+    this.coldArticlesDir = path.join(this.dataDir, 'history-cold', 'articles');
+    this.coldImagesDir = path.join(this.dataDir, 'history-cold', 'images');
+    this.coldArchivesDir = path.join(this.dataDir, 'cold-archives');
     this.dbPath = path.join(this.dataDir, 'rss-reader.db');
 
     fs.mkdirSync(this.dataDir, { recursive: true });
     fs.mkdirSync(this.mediaDir, { recursive: true });
+    fs.mkdirSync(this.coldArticlesDir, { recursive: true });
+    fs.mkdirSync(this.coldImagesDir, { recursive: true });
+    fs.mkdirSync(this.coldArchivesDir, { recursive: true });
 
     this.db = new DatabaseSync(this.dbPath);
     this.initSchema();
@@ -180,6 +223,23 @@ export class AppDatabase {
         read_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS read_history_content (
+        article_id TEXT PRIMARY KEY,
+        content_text TEXT NOT NULL DEFAULT '',
+        image_urls_json TEXT NOT NULL DEFAULT '[]',
+        saved_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS cold_archives (
+        week_key TEXT PRIMARY KEY,
+        article_count INTEGER NOT NULL DEFAULT 0,
+        image_count INTEGER NOT NULL DEFAULT 0,
+        archive_bytes INTEGER NOT NULL DEFAULT 0,
+        filename TEXT NOT NULL DEFAULT '',
+        archive_path TEXT NOT NULL DEFAULT '',
+        archived_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS upstream_cache (
         cache_key TEXT PRIMARY KEY,
         payload_json TEXT NOT NULL,
@@ -239,6 +299,48 @@ export class AppDatabase {
     }
     if (!favCols.includes('total_bytes')) {
       this.db.exec('ALTER TABLE favorite_articles ADD COLUMN total_bytes INTEGER NOT NULL DEFAULT 0');
+    }
+
+    // Schema migration: upgrade read_history to hot/warm/cold tiered metadata
+    const rhCols = (
+      this.db.prepare('PRAGMA table_info(read_history)').all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    const ensureRhCol = (name: string, ddl: string) => {
+      if (!rhCols.includes(name)) {
+        this.db.exec(`ALTER TABLE read_history ADD COLUMN ${ddl}`);
+      }
+    };
+    ensureRhCol('source_id', "source_id TEXT NOT NULL DEFAULT ''");
+    ensureRhCol('url', "url TEXT NOT NULL DEFAULT ''");
+    ensureRhCol('published_at', "published_at TEXT NOT NULL DEFAULT ''");
+    ensureRhCol('first_read_at', "first_read_at TEXT NOT NULL DEFAULT ''");
+    ensureRhCol('read_count', 'read_count INTEGER NOT NULL DEFAULT 1');
+    ensureRhCol('char_count', 'char_count INTEGER NOT NULL DEFAULT 0');
+    ensureRhCol('has_content', 'has_content INTEGER NOT NULL DEFAULT 0');
+    ensureRhCol('has_cold_html', 'has_cold_html INTEGER NOT NULL DEFAULT 0');
+    ensureRhCol('cold_images_json', "cold_images_json TEXT NOT NULL DEFAULT '[]'");
+    ensureRhCol('cold_image_bytes', 'cold_image_bytes INTEGER NOT NULL DEFAULT 0');
+    ensureRhCol('cold_pending_images', 'cold_pending_images INTEGER NOT NULL DEFAULT 0');
+    ensureRhCol('devices_json', "devices_json TEXT NOT NULL DEFAULT '[]'");
+    ensureRhCol('week_key', "week_key TEXT NOT NULL DEFAULT ''");
+
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_read_history_read_at ON read_history(read_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_read_history_week ON read_history(week_key);
+      CREATE INDEX IF NOT EXISTS idx_read_history_source ON read_history(source_id);
+    `);
+
+    // Backfill legacy rows with first_read_at and week_key
+    const needBackfill = this.db
+      .prepare("SELECT article_id, read_at FROM read_history WHERE first_read_at = '' OR week_key = ''")
+      .all() as Array<{ article_id: string; read_at: string }>;
+    if (needBackfill.length > 0) {
+      const stmt = this.db.prepare(
+        "UPDATE read_history SET first_read_at = CASE WHEN first_read_at = '' THEN ? ELSE first_read_at END, week_key = CASE WHEN week_key = '' THEN ? ELSE week_key END WHERE article_id = ?"
+      );
+      for (const row of needBackfill) {
+        stmt.run(row.read_at, computeIsoWeekKey(row.read_at), row.article_id);
+      }
     }
 
     // Auto-migrate legacy saved_downloads into favorite_articles once so zero user data is lost
@@ -1612,27 +1714,791 @@ export class AppDatabase {
     return removed;
   }
 
-  // ---------- Read History ----------
-  markRead(articleId: string, title: string, source: string): void {
+  // ---------- Tiered Read History (Hot + Warm Scheme B + Cold Staging) ----------
+  coldHtmlPath(articleId: string): string {
+    return path.join(this.coldArticlesDir, `${sha1Hex(String(articleId))}.html`);
+  }
+
+  coldImagePath(sha1: string, ext: string): string {
+    const safeExt = (ext || 'jpg').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'jpg';
+    return path.join(this.coldImagesDir, `${sha1}.${safeExt}`);
+  }
+
+  writeColdHtml(articleId: string, html: string): void {
+    fs.writeFileSync(this.coldHtmlPath(articleId), html, 'utf8');
+  }
+
+  readColdHtml(articleId: string): string | null {
+    const p = this.coldHtmlPath(articleId);
+    if (!fs.existsSync(p)) return null;
+    try {
+      return fs.readFileSync(p, 'utf8');
+    } catch {
+      return null;
+    }
+  }
+
+  saveColdImageBuffer(sha1: string, ext: string, buf: Buffer): string {
+    const p = this.coldImagePath(sha1, ext);
+    if (!fs.existsSync(p)) {
+      fs.writeFileSync(p, buf);
+    }
+    return p;
+  }
+
+  listColdImageHashes(): Set<string> {
+    const out = new Set<string>();
+    if (!fs.existsSync(this.coldImagesDir)) return out;
+    for (const f of fs.readdirSync(this.coldImagesDir)) {
+      const dot = f.lastIndexOf('.');
+      if (dot > 0) out.add(f.slice(0, dot));
+    }
+    return out;
+  }
+
+  private mapHistoryRow(r: Record<string, unknown>): ReadHistoryItem {
+    const readAt = String(r.read_at || '');
+    const coldImgs = (() => {
+      try {
+        const p = JSON.parse(String(r.cold_images_json || '[]'));
+        return Array.isArray(p) ? (p as ColdImageMeta[]) : [];
+      } catch {
+        return [];
+      }
+    })();
+    const devices = (() => {
+      try {
+        const p = JSON.parse(String(r.devices_json || '[]'));
+        return Array.isArray(p) ? (p as string[]) : [];
+      } catch {
+        return [];
+      }
+    })();
+    return {
+      articleId: String(r.article_id || ''),
+      title: String(r.title || ''),
+      sourceId: String(r.source_id || ''),
+      source: String(r.source || ''),
+      url: String(r.url || ''),
+      publishedAt: String(r.published_at || ''),
+      firstReadAt: String(r.first_read_at || readAt),
+      lastReadAt: readAt,
+      readAt,
+      readCount: Number(r.read_count || 1),
+      charCount: Number(r.char_count || 0),
+      hasContent: Number(r.has_content || 0) > 0,
+      hasColdHtml: Number(r.has_cold_html || 0) > 0,
+      coldImageCount: coldImgs.length,
+      coldImageBytes: Number(r.cold_image_bytes || 0),
+      coldPendingImages: Number(r.cold_pending_images || 0) > 0,
+      devices,
+      weekKey: String(r.week_key || computeIsoWeekKey(readAt)),
+    };
+  }
+
+  markRead(
+    articleId: string,
+    title: string,
+    source: string,
+    extra?: { sourceId?: string; url?: string; publishedAt?: string; device?: string }
+  ): void {
+    const id = String(articleId);
     const now = new Date().toISOString();
+    const weekKey = computeIsoWeekKey(now);
+    const device = extra?.device || 'desktop';
+    const existing = this.db
+      .prepare('SELECT source_id, url, published_at, first_read_at, read_count, devices_json FROM read_history WHERE article_id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+
+    const prevDevices: string[] = (() => {
+      try {
+        return existing ? (JSON.parse(String(existing.devices_json || '[]')) as string[]) : [];
+      } catch {
+        return [];
+      }
+    })();
+    const devices = Array.from(new Set([...prevDevices, device].filter(Boolean)));
+    const sourceId = extra?.sourceId || String(existing?.source_id || '');
+    const url = extra?.url || String(existing?.url || '');
+    const publishedAt = extra?.publishedAt || String(existing?.published_at || '');
+    const firstReadAt = String(existing?.first_read_at || now);
+    const readCount = Number(existing?.read_count || 0) + 1;
+
     this.db
       .prepare(
-        `INSERT INTO read_history(article_id, title, source, read_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(article_id) DO UPDATE SET read_at = excluded.read_at, title = excluded.title`
+        `INSERT INTO read_history(
+           article_id, title, source, source_id, url, published_at,
+           first_read_at, read_at, read_count, devices_json, week_key
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(article_id) DO UPDATE SET
+           title = CASE WHEN excluded.title != '' THEN excluded.title ELSE read_history.title END,
+           source = CASE WHEN excluded.source != '' THEN excluded.source ELSE read_history.source END,
+           source_id = CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE read_history.source_id END,
+           url = CASE WHEN excluded.url != '' THEN excluded.url ELSE read_history.url END,
+           published_at = CASE WHEN excluded.published_at != '' THEN excluded.published_at ELSE read_history.published_at END,
+           read_at = excluded.read_at,
+           read_count = excluded.read_count,
+           devices_json = excluded.devices_json,
+           week_key = excluded.week_key`
       )
-      .run(String(articleId), title, source, now);
+      .run(id, title, source, sourceId, url, publishedAt, firstReadAt, now, readCount, JSON.stringify(devices), weekKey);
+  }
+
+  saveHistorySnapshot(input: {
+    articleId: string;
+    title: string;
+    sourceId?: string;
+    source: string;
+    url?: string;
+    publishedAt?: string;
+    contentText: string;
+    imageUrls: string[];
+    charCount: number;
+    coldHtml?: string | null;
+    coldImages?: ColdImageMeta[];
+    coldPendingImages?: boolean;
+    device?: string;
+  }): void {
+    const id = String(input.articleId);
+    const now = new Date().toISOString();
+    const device = input.device || 'desktop';
+    if (input.coldHtml) {
+      this.writeColdHtml(id, input.coldHtml);
+    }
+
+    const existing = this.db
+      .prepare('SELECT * FROM read_history WHERE article_id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    const existingContent = this.db
+      .prepare('SELECT content_text, image_urls_json FROM read_history_content WHERE article_id = ?')
+      .get(id) as { content_text: string; image_urls_json: string } | undefined;
+
+    const prevText = existingContent?.content_text || '';
+    const mergedText = input.contentText.length >= prevText.length ? input.contentText : prevText;
+    const prevUrls: string[] = (() => {
+      try {
+        return existingContent ? (JSON.parse(existingContent.image_urls_json || '[]') as string[]) : [];
+      } catch {
+        return [];
+      }
+    })();
+    const mergedUrls = Array.from(new Set([...prevUrls, ...(input.imageUrls || [])].filter(Boolean)));
+
+    if (mergedText || mergedUrls.length > 0) {
+      this.db
+        .prepare(
+          `INSERT INTO read_history_content(article_id, content_text, image_urls_json, saved_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(article_id) DO UPDATE SET
+             content_text = excluded.content_text,
+             image_urls_json = excluded.image_urls_json,
+             saved_at = excluded.saved_at`
+        )
+        .run(id, mergedText, JSON.stringify(mergedUrls), now);
+    }
+
+    const prevImgs: ColdImageMeta[] = (() => {
+      try {
+        return existing ? (JSON.parse(String(existing.cold_images_json || '[]')) as ColdImageMeta[]) : [];
+      } catch {
+        return [];
+      }
+    })();
+    const imgMap = new Map<string, ColdImageMeta>();
+    for (const img of prevImgs) if (img.sha1) imgMap.set(img.sha1, img);
+    for (const img of input.coldImages || []) if (img.sha1) imgMap.set(img.sha1, img);
+    const mergedImgs = Array.from(imgMap.values());
+    const coldImageBytes = mergedImgs.reduce((s, x) => s + (x.bytes || 0), 0);
+
+    const prevDevices: string[] = (() => {
+      try {
+        return existing ? (JSON.parse(String(existing.devices_json || '[]')) as string[]) : [];
+      } catch {
+        return [];
+      }
+    })();
+    const devices = Array.from(new Set([...prevDevices, device].filter(Boolean)));
+    const readAt = String(existing?.read_at || now);
+    const firstReadAt = String(existing?.first_read_at || readAt);
+    const weekKey = String(existing?.week_key || computeIsoWeekKey(readAt));
+    const hasColdHtml = input.coldHtml || Number(existing?.has_cold_html || 0) > 0 ? 1 : 0;
+    const coldPending =
+      mergedImgs.length > 0
+        ? 0
+        : input.coldPendingImages !== undefined
+          ? input.coldPendingImages
+            ? 1
+            : 0
+          : Number(existing?.cold_pending_images || 0);
+
+    this.db
+      .prepare(
+        `INSERT INTO read_history(
+           article_id, title, source, source_id, url, published_at,
+           first_read_at, read_at, read_count, char_count, has_content,
+           has_cold_html, cold_images_json, cold_image_bytes, cold_pending_images,
+           devices_json, week_key
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(article_id) DO UPDATE SET
+           title = CASE WHEN excluded.title != '' THEN excluded.title ELSE read_history.title END,
+           source = CASE WHEN excluded.source != '' THEN excluded.source ELSE read_history.source END,
+           source_id = CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE read_history.source_id END,
+           url = CASE WHEN excluded.url != '' THEN excluded.url ELSE read_history.url END,
+           published_at = CASE WHEN excluded.published_at != '' THEN excluded.published_at ELSE read_history.published_at END,
+           char_count = MAX(read_history.char_count, excluded.char_count),
+           has_content = MAX(read_history.has_content, excluded.has_content),
+           has_cold_html = MAX(read_history.has_cold_html, excluded.has_cold_html),
+           cold_images_json = excluded.cold_images_json,
+           cold_image_bytes = excluded.cold_image_bytes,
+           cold_pending_images = excluded.cold_pending_images,
+           devices_json = excluded.devices_json`
+      )
+      .run(
+        id,
+        input.title || String(existing?.title || ''),
+        input.source || String(existing?.source || ''),
+        input.sourceId || String(existing?.source_id || ''),
+        input.url || String(existing?.url || ''),
+        input.publishedAt || String(existing?.published_at || ''),
+        firstReadAt,
+        readAt,
+        Number(existing?.read_count || 1),
+        Math.max(input.charCount || 0, Number(existing?.char_count || 0), mergedText.replace(/\s+/g, '').length),
+        mergedText ? 1 : 0,
+        hasColdHtml,
+        JSON.stringify(mergedImgs),
+        coldImageBytes,
+        coldPending,
+        JSON.stringify(devices),
+        weekKey
+      );
   }
 
   listReadIds(): string[] {
     const rows = this.db
-      .prepare('SELECT article_id FROM read_history ORDER BY read_at DESC LIMIT 2000')
+      .prepare('SELECT article_id FROM read_history ORDER BY read_at DESC')
       .all() as Array<{ article_id: string }>;
     return rows.map((r) => r.article_id);
   }
 
+  listReadHistory(opts?: {
+    q?: string;
+    fulltext?: boolean;
+    sourceId?: string;
+    weekKey?: string;
+    monthKey?: string;
+  }): ReadHistoryItem[] {
+    const where: string[] = [];
+    const args: Array<string | number> = [];
+    if (opts?.sourceId) {
+      where.push('h.source_id = ?');
+      args.push(opts.sourceId);
+    }
+    if (opts?.weekKey) {
+      where.push('h.week_key = ?');
+      args.push(opts.weekKey);
+    }
+    if (opts?.monthKey) {
+      where.push("substr(h.read_at, 1, 7) = ?");
+      args.push(opts.monthKey);
+    }
+    const q = (opts?.q || '').trim();
+    const joinContent = Boolean(q && opts?.fulltext);
+    if (q) {
+      const terms = q.split(/[\s,，]+/).filter(Boolean);
+      for (const term of terms) {
+        const like = `%${term}%`;
+        if (joinContent) {
+          where.push('(h.title LIKE ? OR h.source LIKE ? OR COALESCE(c.content_text, \'\') LIKE ?)');
+          args.push(like, like, like);
+        } else {
+          where.push('(h.title LIKE ? OR h.source LIKE ?)');
+          args.push(like, like);
+        }
+      }
+    }
+    const sql = `SELECT h.* FROM read_history h ${
+      joinContent ? 'LEFT JOIN read_history_content c ON c.article_id = h.article_id' : ''
+    } ${where.length > 0 ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY h.read_at DESC`;
+    const rows = this.db.prepare(sql).all(...args) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapHistoryRow(r));
+  }
+
+  getHistoryContent(articleId: string): {
+    item: ReadHistoryItem | null;
+    content: ReadHistoryContent | null;
+    coldHtml: string | null;
+    coldImages: ColdImageMeta[];
+  } {
+    const row = this.db
+      .prepare('SELECT * FROM read_history WHERE article_id = ?')
+      .get(String(articleId)) as Record<string, unknown> | undefined;
+    const cRow = this.db
+      .prepare('SELECT article_id, content_text, image_urls_json, saved_at FROM read_history_content WHERE article_id = ?')
+      .get(String(articleId)) as
+      | { article_id: string; content_text: string; image_urls_json: string; saved_at: string }
+      | undefined;
+    const coldImages: ColdImageMeta[] = (() => {
+      try {
+        return row ? (JSON.parse(String(row.cold_images_json || '[]')) as ColdImageMeta[]) : [];
+      } catch {
+        return [];
+      }
+    })();
+    return {
+      item: row ? this.mapHistoryRow(row) : null,
+      content: cRow
+        ? {
+            articleId: cRow.article_id,
+            contentText: cRow.content_text,
+            imageUrls: (() => {
+              try {
+                return JSON.parse(cRow.image_urls_json || '[]') as string[];
+              } catch {
+                return [];
+              }
+            })(),
+            savedAt: cRow.saved_at,
+          }
+        : null,
+      coldHtml: row && Number(row.has_cold_html || 0) > 0 ? this.readColdHtml(articleId) : null,
+      coldImages,
+    };
+  }
+
+  deleteReadHistoryItem(articleId: string): boolean {
+    const id = String(articleId);
+    const info = this.db.prepare('DELETE FROM read_history WHERE article_id = ?').run(id);
+    this.db.prepare('DELETE FROM read_history_content WHERE article_id = ?').run(id);
+    try {
+      const p = this.coldHtmlPath(id);
+      if (fs.existsSync(p)) fs.unlinkSync(p);
+    } catch {
+      // ignore
+    }
+    return Number(info.changes) > 0;
+  }
+
   clearReadHistory(): void {
-    this.db.exec('DELETE FROM read_history');
+    this.db.exec('DELETE FROM read_history; DELETE FROM read_history_content;');
+    try {
+      for (const dir of [this.coldArticlesDir, this.coldImagesDir]) {
+        if (fs.existsSync(dir)) {
+          for (const f of fs.readdirSync(dir)) {
+            fs.rmSync(path.join(dir, f), { force: true });
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  exportHistorySyncRecords(opts?: {
+    weekKey?: string;
+    monthKey?: string;
+    year?: string;
+    includeContent?: boolean;
+    includeColdHtml?: boolean;
+  }): HistorySyncRecord[] {
+    const where: string[] = [];
+    const args: string[] = [];
+    if (opts?.weekKey) {
+      where.push('h.week_key = ?');
+      args.push(opts.weekKey);
+    }
+    if (opts?.monthKey) {
+      where.push('substr(h.read_at, 1, 7) = ?');
+      args.push(opts.monthKey);
+    }
+    if (opts?.year) {
+      where.push('substr(h.read_at, 1, 4) = ?');
+      args.push(opts.year);
+    }
+    const includeContent = opts?.includeContent !== false;
+    const sql = `SELECT h.*, c.content_text, c.image_urls_json FROM read_history h
+      LEFT JOIN read_history_content c ON c.article_id = h.article_id
+      ${where.length > 0 ? 'WHERE ' + where.join(' AND ') : ''}
+      ORDER BY h.read_at DESC`;
+    const rows = this.db.prepare(sql).all(...args) as Array<Record<string, unknown>>;
+    return rows.map((r) => {
+      const item = this.mapHistoryRow(r);
+      const coldImgs: ColdImageMeta[] = (() => {
+        try {
+          return JSON.parse(String(r.cold_images_json || '[]')) as ColdImageMeta[];
+        } catch {
+          return [];
+        }
+      })();
+      const imageUrls: string[] = (() => {
+        try {
+          return JSON.parse(String(r.image_urls_json || '[]')) as string[];
+        } catch {
+          return [];
+        }
+      })();
+      return {
+        articleId: item.articleId,
+        title: item.title,
+        sourceId: item.sourceId,
+        source: item.source,
+        url: item.url,
+        publishedAt: item.publishedAt,
+        firstReadAt: item.firstReadAt,
+        lastReadAt: item.lastReadAt,
+        readCount: item.readCount,
+        charCount: item.charCount,
+        devices: item.devices,
+        contentText: includeContent ? String(r.content_text || '') : '',
+        imageUrls,
+        coldPendingImages: item.coldPendingImages,
+        coldHtml: opts?.includeColdHtml && item.hasColdHtml ? this.readColdHtml(item.articleId) : null,
+        coldImages: coldImgs,
+      };
+    });
+  }
+
+  mergeHistorySyncRecords(
+    records: HistorySyncRecord[],
+    mode: 'merge' | 'replace' = 'merge'
+  ): { mergedCount: number; contentCount: number } {
+    if (mode === 'replace') {
+      this.clearReadHistory();
+    }
+    let mergedCount = 0;
+    let contentCount = 0;
+    const now = new Date().toISOString();
+
+    for (const rec of records) {
+      if (!rec?.articleId) continue;
+      const id = String(rec.articleId);
+      if (rec.coldHtml) {
+        this.writeColdHtml(id, rec.coldHtml);
+      }
+      const existing = this.db
+        .prepare('SELECT * FROM read_history WHERE article_id = ?')
+        .get(id) as Record<string, unknown> | undefined;
+      const existingC = this.db
+        .prepare('SELECT content_text, image_urls_json FROM read_history_content WHERE article_id = ?')
+        .get(id) as { content_text: string; image_urls_json: string } | undefined;
+
+      const prevLast = String(existing?.read_at || '');
+      const prevFirst = String(existing?.first_read_at || '');
+      const lastReadAt = !prevLast || (rec.lastReadAt && rec.lastReadAt > prevLast) ? rec.lastReadAt || prevLast || now : prevLast;
+      const firstReadAt =
+        !prevFirst || (rec.firstReadAt && rec.firstReadAt < prevFirst)
+          ? rec.firstReadAt || rec.lastReadAt || prevFirst || now
+          : prevFirst;
+
+      const prevText = existingC?.content_text || '';
+      const mergedText = (rec.contentText || '').length >= prevText.length ? rec.contentText || '' : prevText;
+      const prevUrls: string[] = (() => {
+        try {
+          return existingC ? (JSON.parse(existingC.image_urls_json || '[]') as string[]) : [];
+        } catch {
+          return [];
+        }
+      })();
+      const mergedUrls = Array.from(new Set([...prevUrls, ...(rec.imageUrls || [])].filter(Boolean)));
+      if (mergedText || mergedUrls.length > 0) {
+        this.db
+          .prepare(
+            `INSERT INTO read_history_content(article_id, content_text, image_urls_json, saved_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(article_id) DO UPDATE SET
+               content_text = excluded.content_text,
+               image_urls_json = excluded.image_urls_json,
+               saved_at = excluded.saved_at`
+          )
+          .run(id, mergedText, JSON.stringify(mergedUrls), now);
+        if (mergedText) contentCount++;
+      }
+
+      const prevImgs: ColdImageMeta[] = (() => {
+        try {
+          return existing ? (JSON.parse(String(existing.cold_images_json || '[]')) as ColdImageMeta[]) : [];
+        } catch {
+          return [];
+        }
+      })();
+      const imgMap = new Map<string, ColdImageMeta>();
+      for (const img of prevImgs) if (img.sha1) imgMap.set(img.sha1, img);
+      for (const img of rec.coldImages || []) if (img.sha1) imgMap.set(img.sha1, img);
+      const mergedImgs = Array.from(imgMap.values());
+      const coldImageBytes = mergedImgs.reduce((s, x) => s + (x.bytes || 0), 0);
+
+      const prevDevices: string[] = (() => {
+        try {
+          return existing ? (JSON.parse(String(existing.devices_json || '[]')) as string[]) : [];
+        } catch {
+          return [];
+        }
+      })();
+      const devices = Array.from(new Set([...prevDevices, ...(rec.devices || [])].filter(Boolean)));
+      const hasColdHtml = rec.coldHtml || Number(existing?.has_cold_html || 0) > 0 ? 1 : 0;
+      const coldPending =
+        mergedImgs.length > 0
+          ? 0
+          : rec.coldPendingImages !== undefined
+            ? rec.coldPendingImages
+              ? 1
+              : 0
+            : Number(existing?.cold_pending_images || 0);
+
+      this.db
+        .prepare(
+          `INSERT INTO read_history(
+             article_id, title, source, source_id, url, published_at,
+             first_read_at, read_at, read_count, char_count, has_content,
+             has_cold_html, cold_images_json, cold_image_bytes, cold_pending_images,
+             devices_json, week_key
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(article_id) DO UPDATE SET
+             title = CASE WHEN excluded.title != '' THEN excluded.title ELSE read_history.title END,
+             source = CASE WHEN excluded.source != '' THEN excluded.source ELSE read_history.source END,
+             source_id = CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE read_history.source_id END,
+             url = CASE WHEN excluded.url != '' THEN excluded.url ELSE read_history.url END,
+             published_at = CASE WHEN excluded.published_at != '' THEN excluded.published_at ELSE read_history.published_at END,
+             first_read_at = excluded.first_read_at,
+             read_at = excluded.read_at,
+             read_count = excluded.read_count,
+             char_count = excluded.char_count,
+             has_content = excluded.has_content,
+             has_cold_html = excluded.has_cold_html,
+             cold_images_json = excluded.cold_images_json,
+             cold_image_bytes = excluded.cold_image_bytes,
+             cold_pending_images = excluded.cold_pending_images,
+             devices_json = excluded.devices_json,
+             week_key = excluded.week_key`
+        )
+        .run(
+          id,
+          rec.title || String(existing?.title || ''),
+          rec.source || String(existing?.source || ''),
+          rec.sourceId || String(existing?.source_id || ''),
+          rec.url || String(existing?.url || ''),
+          rec.publishedAt || String(existing?.published_at || ''),
+          firstReadAt,
+          lastReadAt,
+          Math.max(rec.readCount || 1, Number(existing?.read_count || 1)),
+          Math.max(rec.charCount || 0, Number(existing?.char_count || 0), mergedText.replace(/\s+/g, '').length),
+          mergedText ? 1 : 0,
+          hasColdHtml,
+          JSON.stringify(mergedImgs),
+          coldImageBytes,
+          coldPending,
+          JSON.stringify(devices),
+          computeIsoWeekKey(lastReadAt)
+        );
+      mergedCount++;
+    }
+    return { mergedCount, contentCount };
+  }
+
+  listColdWeeks(): ColdWeekSummary[] {
+    const rows = this.db
+      .prepare('SELECT week_key, read_at, has_cold_html, cold_images_json, cold_pending_images, devices_json FROM read_history ORDER BY read_at DESC')
+      .all() as Array<Record<string, unknown>>;
+    const archives = this.db
+      .prepare('SELECT * FROM cold_archives')
+      .all() as Array<{ week_key: string; filename: string; archive_path: string; archived_at: string }>;
+    const archiveMap = new Map(archives.map((a) => [a.week_key, a]));
+
+    const weekMap = new Map<
+      string,
+      {
+        articleCount: number;
+        coldHtmlCount: number;
+        pendingImageArticles: number;
+        imgMap: Map<string, number>;
+        devices: Record<string, number>;
+      }
+    >();
+
+    for (const r of rows) {
+      const wk = String(r.week_key || computeIsoWeekKey(String(r.read_at || '')));
+      let e = weekMap.get(wk);
+      if (!e) {
+        e = { articleCount: 0, coldHtmlCount: 0, pendingImageArticles: 0, imgMap: new Map(), devices: {} };
+        weekMap.set(wk, e);
+      }
+      e.articleCount++;
+      if (Number(r.has_cold_html || 0) > 0) e.coldHtmlCount++;
+      if (Number(r.cold_pending_images || 0) > 0) e.pendingImageArticles++;
+      try {
+        const imgs = JSON.parse(String(r.cold_images_json || '[]')) as ColdImageMeta[];
+        for (const img of imgs) {
+          if (img.sha1 && !e.imgMap.has(img.sha1)) e.imgMap.set(img.sha1, img.bytes || 0);
+        }
+      } catch {
+        // ignore
+      }
+      try {
+        const devs = JSON.parse(String(r.devices_json || '[]')) as string[];
+        for (const d of devs) e.devices[d] = (e.devices[d] || 0) + 1;
+      } catch {
+        // ignore
+      }
+    }
+
+    return Array.from(weekMap.entries())
+      .sort(([a], [b]) => b.localeCompare(a))
+      .map(([weekKey, e]) => {
+        let stagingBytes = 0;
+        for (const b of e.imgMap.values()) stagingBytes += b;
+        const arch = archiveMap.get(weekKey);
+        return {
+          weekKey,
+          dateRange: formatWeekDateRange(weekKey),
+          articleCount: e.articleCount,
+          coldHtmlCount: e.coldHtmlCount,
+          pendingImageArticles: e.pendingImageArticles,
+          imageCount: e.imgMap.size,
+          stagingBytes,
+          devices: e.devices,
+          archivedAt: arch?.archived_at || null,
+          archiveFilename: arch?.filename || null,
+          archivePath: arch?.archive_path || null,
+        };
+      });
+  }
+
+  saveColdArchiveRecord(input: {
+    weekKey: string;
+    articleCount: number;
+    imageCount: number;
+    archiveBytes: number;
+    filename: string;
+    archivePath: string;
+  }): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO cold_archives(week_key, article_count, image_count, archive_bytes, filename, archive_path, archived_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(week_key) DO UPDATE SET
+           article_count = excluded.article_count,
+           image_count = excluded.image_count,
+           archive_bytes = excluded.archive_bytes,
+           filename = excluded.filename,
+           archive_path = excluded.archive_path,
+           archived_at = excluded.archived_at`
+      )
+      .run(input.weekKey, input.articleCount, input.imageCount, input.archiveBytes, input.filename, input.archivePath, now);
+  }
+
+  getColdArchiveRecord(weekKey: string): { filename: string; archivePath: string; archivedAt: string } | null {
+    const row = this.db
+      .prepare('SELECT filename, archive_path, archived_at FROM cold_archives WHERE week_key = ?')
+      .get(weekKey) as { filename: string; archive_path: string; archived_at: string } | undefined;
+    return row ? { filename: row.filename, archivePath: row.archive_path, archivedAt: row.archived_at } : null;
+  }
+
+  cleanWeekColdStaging(weekKey: string): { freedBytes: number; clearedArticles: number } {
+    const all = this.db
+      .prepare('SELECT article_id, week_key, has_cold_html, cold_images_json FROM read_history')
+      .all() as Array<{ article_id: string; week_key: string; has_cold_html: number; cold_images_json: string }>;
+    const keepHashes = new Set<string>();
+    const candidateDelete = new Map<string, { ext: string; bytes: number }>();
+    let clearedArticles = 0;
+
+    const updateStmt = this.db.prepare(
+      "UPDATE read_history SET has_cold_html = 0, cold_images_json = '[]', cold_image_bytes = 0 WHERE article_id = ?"
+    );
+    for (const r of all) {
+      const imgs: ColdImageMeta[] = (() => {
+        try {
+          return JSON.parse(r.cold_images_json || '[]') as ColdImageMeta[];
+        } catch {
+          return [];
+        }
+      })();
+      if (r.week_key === weekKey) {
+        if (r.has_cold_html > 0 || imgs.length > 0) {
+          clearedArticles++;
+          for (const img of imgs) if (img.sha1) candidateDelete.set(img.sha1, { ext: img.ext, bytes: img.bytes || 0 });
+          updateStmt.run(r.article_id);
+          try {
+            const p = this.coldHtmlPath(r.article_id);
+            if (fs.existsSync(p)) fs.unlinkSync(p);
+          } catch {
+            // ignore
+          }
+        }
+      } else {
+        for (const img of imgs) if (img.sha1) keepHashes.add(img.sha1);
+      }
+    }
+
+    let freedBytes = 0;
+    for (const [sha1, meta] of candidateDelete.entries()) {
+      if (!keepHashes.has(sha1)) {
+        freedBytes += meta.bytes;
+        try {
+          const p = this.coldImagePath(sha1, meta.ext);
+          if (fs.existsSync(p)) fs.unlinkSync(p);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return { freedBytes, clearedArticles };
+  }
+
+  getColdStagingStats(): ColdStagingStats {
+    const counts = this.db
+      .prepare('SELECT COUNT(*) AS total, SUM(CASE WHEN has_content > 0 THEN 1 ELSE 0 END) AS content_cnt FROM read_history')
+      .get() as { total: number; content_cnt: number | null };
+    let htmlCount = 0;
+    let imageCount = 0;
+    let totalBytes = 0;
+    try {
+      if (fs.existsSync(this.coldArticlesDir)) {
+        for (const f of fs.readdirSync(this.coldArticlesDir)) {
+          const st = fs.statSync(path.join(this.coldArticlesDir, f));
+          if (st.isFile()) {
+            htmlCount++;
+            totalBytes += st.size;
+          }
+        }
+      }
+      if (fs.existsSync(this.coldImagesDir)) {
+        for (const f of fs.readdirSync(this.coldImagesDir)) {
+          const st = fs.statSync(path.join(this.coldImagesDir, f));
+          if (st.isFile()) {
+            imageCount++;
+            totalBytes += st.size;
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return {
+      htmlCount,
+      imageCount,
+      totalBytes,
+      articleCount: Number(counts?.total || 0),
+      contentCount: Number(counts?.content_cnt || 0),
+    };
+  }
+
+  getExistingHistoryDiffIndex(): {
+    articles: Map<string, { hasContent: boolean; hasColdHtml: boolean; lastReadAt: string }>;
+    images: Set<string>;
+  } {
+    const rows = this.db
+      .prepare('SELECT article_id, has_content, has_cold_html, read_at FROM read_history')
+      .all() as Array<{ article_id: string; has_content: number; has_cold_html: number; read_at: string }>;
+    const articles = new Map<string, { hasContent: boolean; hasColdHtml: boolean; lastReadAt: string }>();
+    for (const r of rows) {
+      articles.set(r.article_id, {
+        hasContent: Number(r.has_content || 0) > 0,
+        hasColdHtml: Number(r.has_cold_html || 0) > 0,
+        lastReadAt: String(r.read_at || ''),
+      });
+    }
+    return { articles, images: this.listColdImageHashes() };
   }
 
   // ---------- Custom RSS Sources & Cached Items ----------
@@ -1896,8 +2762,22 @@ export class AppDatabase {
       createdAt: a.createdAt,
     }));
     const readRows = this.db
-      .prepare('SELECT article_id, title, source, read_at FROM read_history ORDER BY read_at DESC LIMIT 2000')
-      .all() as Array<{ article_id: string; title: string; source: string; read_at: string }>;
+      .prepare(
+        `SELECT article_id, title, source, source_id, url, published_at, first_read_at, read_at, read_count, devices_json
+         FROM read_history ORDER BY read_at DESC`
+      )
+      .all() as Array<{
+      article_id: string;
+      title: string;
+      source: string;
+      source_id: string;
+      url: string;
+      published_at: string;
+      first_read_at: string;
+      read_at: string;
+      read_count: number;
+      devices_json: string;
+    }>;
 
     return {
       schemaVersion: 1,
@@ -1912,6 +2792,13 @@ export class AppDatabase {
         articleId: r.article_id,
         title: r.title,
         source: r.source,
+        sourceId: r.source_id || '',
+        url: r.url || '',
+        publishedAt: r.published_at || '',
+        firstReadAt: r.first_read_at || r.read_at,
+        lastReadAt: r.read_at,
+        readCount: Number(r.read_count || 1),
+        devices: safeJsonArray(r.devices_json || '[]'),
         readAt: r.read_at,
       })),
     };
@@ -2077,13 +2964,38 @@ export class AppDatabase {
 
       if (Array.isArray(payload.readHistory)) {
         const stmt = this.db.prepare(
-          `INSERT INTO read_history(article_id, title, source, read_at)
-           VALUES (?, ?, ?, ?)
-           ON CONFLICT(article_id) DO UPDATE SET read_at = excluded.read_at`
+          `INSERT INTO read_history(
+             article_id, title, source, source_id, url, published_at,
+             first_read_at, read_at, read_count, devices_json, week_key
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(article_id) DO UPDATE SET
+             title = CASE WHEN excluded.title != '' THEN excluded.title ELSE read_history.title END,
+             source = CASE WHEN excluded.source != '' THEN excluded.source ELSE read_history.source END,
+             source_id = CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE read_history.source_id END,
+             url = CASE WHEN excluded.url != '' THEN excluded.url ELSE read_history.url END,
+             published_at = CASE WHEN excluded.published_at != '' THEN excluded.published_at ELSE read_history.published_at END,
+             read_at = CASE WHEN excluded.read_at > read_history.read_at THEN excluded.read_at ELSE read_history.read_at END,
+             first_read_at = CASE WHEN read_history.first_read_at = '' OR excluded.first_read_at < read_history.first_read_at THEN excluded.first_read_at ELSE read_history.first_read_at END,
+             read_count = MAX(read_history.read_count, excluded.read_count)`
         );
         for (const r of payload.readHistory) {
           if (!r?.articleId) continue;
-          stmt.run(String(r.articleId), String(r.title ?? ''), String(r.source ?? ''), r.readAt || now);
+          const readAt = r.lastReadAt || r.readAt || now;
+          const firstReadAt = r.firstReadAt || readAt;
+          const devices = Array.isArray(r.devices) && r.devices.length > 0 ? r.devices : [];
+          stmt.run(
+            String(r.articleId),
+            String(r.title ?? ''),
+            String(r.source ?? ''),
+            String(r.sourceId ?? ''),
+            String(r.url ?? ''),
+            String(r.publishedAt ?? ''),
+            firstReadAt,
+            readAt,
+            Number(r.readCount || 1),
+            JSON.stringify(devices),
+            computeIsoWeekKey(readAt)
+          );
           readHistory++;
         }
       }

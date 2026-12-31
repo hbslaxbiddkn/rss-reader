@@ -2,17 +2,27 @@
  * IndexedDB persistence layer for standalone Capacitor (Android/iOS) runtime.
  * Mirrors the exact data model of server/db.ts without needing a local Node server.
  */
+import { Capacitor } from '@capacitor/core';
+import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
 import type {
+  ColdImageMeta,
+  ColdStagingStats,
+  ColdWeekSummary,
   DownloadFolder,
   FavoriteArticle,
   FavoriteFolder,
+  HistorySyncRecord,
   OfflineArticleSummary,
   OfflineGroupSummary,
+  ReadHistoryContent,
+  ReadHistoryItem,
   SavedDownloadArticleSummary,
 } from '../types';
+import { getIsoWeekKey, getLocalMonthKey, getWeekDateRangeLabel } from '../utils/historyText';
 
 const DB_NAME = 'rss_reader_v1';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
+let legacyMigrated = false;
 
 export interface NativeCustomGroup {
   id: string;
@@ -113,7 +123,44 @@ export interface NativeReadEntry {
   articleId: string;
   title: string;
   source: string;
+  sourceId?: string;
+  url?: string;
+  publishedAt?: string;
+  firstReadAt?: string;
+  lastReadAt?: string;
+  readCount?: number;
+  devices?: string[];
   readAt: string;
+}
+
+interface StoredReadHistoryRow {
+  articleId: string;
+  title: string;
+  sourceId: string;
+  source: string;
+  url: string;
+  publishedAt: string;
+  firstReadAt: string;
+  lastReadAt: string;
+  readCount: number;
+  charCount: number;
+  hasContent: boolean;
+  hasColdHtml: boolean;
+  coldImages: ColdImageMeta[];
+  coldImageBytes: number;
+  coldPendingImages: boolean;
+  devices: string[];
+  weekKey: string;
+}
+
+interface StoredColdArchiveRow {
+  weekKey: string;
+  articleCount: number;
+  imageCount: number;
+  archiveBytes: number;
+  filename: string;
+  archivePath: string;
+  archivedAt: string;
 }
 
 export interface NativeBackupData {
@@ -167,7 +214,30 @@ interface StoredFavArticle {
 }
 
 let dbPromise: Promise<IDBDatabase> | null = null;
-let legacyMigrated = false;
+let historyMigrated = false;
+
+function hashArticleKey(articleId: string): string {
+  // Fast deterministic 64-bit hex fingerprint safe for filenames on iOS/Android/Windows
+  let h1 = 0xdeadbeef ^ articleId.length;
+  let h2 = 0x41c6ce57 ^ articleId.length;
+  for (let i = 0; i < articleId.length; i++) {
+    const ch = articleId.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return `${(h2 >>> 0).toString(16).padStart(8, '0')}${(h1 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+function coldHtmlRelPath(articleId: string): string {
+  return `history-cold/articles/${hashArticleKey(articleId)}.html`;
+}
+
+function coldImageRelPath(sha1: string, ext: string): string {
+  const safeExt = (ext || 'jpg').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'jpg';
+  return `history-cold/images/${sha1}.${safeExt}`;
+}
 
 function openDb(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise;
@@ -191,11 +261,89 @@ function openDb(): Promise<IDBDatabase> {
         dlStore.createIndex('by_folder', 'folderId', { unique: false });
         dlStore.createIndex('by_article', 'articleId', { unique: false });
       }
+      if (!db.objectStoreNames.contains('read_history')) {
+        const rh = db.createObjectStore('read_history', { keyPath: 'articleId' });
+        rh.createIndex('by_read_at', 'lastReadAt', { unique: false });
+        rh.createIndex('by_week', 'weekKey', { unique: false });
+        rh.createIndex('by_source', 'sourceId', { unique: false });
+      }
+      if (!db.objectStoreNames.contains('read_history_content')) {
+        db.createObjectStore('read_history_content', { keyPath: 'articleId' });
+      }
+      if (!db.objectStoreNames.contains('cold_archives')) {
+        db.createObjectStore('cold_archives', { keyPath: 'weekKey' });
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
   return dbPromise;
+}
+
+function storedToReadHistoryItem(r: StoredReadHistoryRow): ReadHistoryItem {
+  const lastReadAt = r.lastReadAt || r.firstReadAt || new Date().toISOString();
+  return {
+    articleId: r.articleId,
+    title: r.title || '',
+    sourceId: r.sourceId || '',
+    source: r.source || '',
+    url: r.url || '',
+    publishedAt: r.publishedAt || '',
+    firstReadAt: r.firstReadAt || lastReadAt,
+    lastReadAt,
+    readAt: lastReadAt,
+    readCount: r.readCount || 1,
+    charCount: r.charCount || 0,
+    hasContent: Boolean(r.hasContent),
+    hasColdHtml: Boolean(r.hasColdHtml),
+    coldImageCount: Array.isArray(r.coldImages) ? r.coldImages.length : 0,
+    coldImageBytes: r.coldImageBytes || 0,
+    coldPendingImages: Boolean(r.coldPendingImages),
+    devices: Array.isArray(r.devices) ? r.devices : [],
+    weekKey: r.weekKey || getIsoWeekKey(lastReadAt),
+  };
+}
+
+async function ensureHistoryMigrated(): Promise<void> {
+  if (historyMigrated) return;
+  historyMigrated = true;
+  const legacy = await kvGet<NativeReadEntry[]>('read_history', []);
+  if (!Array.isArray(legacy) || legacy.length === 0) return;
+  const db = await openDb();
+  const tx = db.transaction(['read_history', 'kv'], 'readwrite');
+  const store = tx.objectStore('read_history');
+  const platform = Capacitor.getPlatform();
+  for (const item of legacy) {
+    if (!item?.articleId) continue;
+    const readAt = item.readAt || item.lastReadAt || new Date().toISOString();
+    const existing = (await idbReq(store.get(String(item.articleId)))) as StoredReadHistoryRow | undefined;
+    if (!existing) {
+      store.put({
+        articleId: String(item.articleId),
+        title: String(item.title || ''),
+        sourceId: String(item.sourceId || ''),
+        source: String(item.source || ''),
+        url: String(item.url || ''),
+        publishedAt: String(item.publishedAt || ''),
+        firstReadAt: item.firstReadAt || readAt,
+        lastReadAt: readAt,
+        readCount: item.readCount || 1,
+        charCount: 0,
+        hasContent: false,
+        hasColdHtml: false,
+        coldImages: [],
+        coldImageBytes: 0,
+        coldPendingImages: false,
+        devices: Array.isArray(item.devices) && item.devices.length > 0 ? item.devices : [platform],
+        weekKey: getIsoWeekKey(readAt),
+      } satisfies StoredReadHistoryRow);
+    }
+  }
+  tx.objectStore('kv').put({ key: 'read_history', value: [] });
+  await new Promise<void>((res, rej) => {
+    tx.oncomplete = () => res();
+    tx.onerror = () => rej(tx.error);
+  });
 }
 
 function idbReq<T>(req: IDBRequest<T>): Promise<T> {
@@ -1250,33 +1398,584 @@ export const nativeStorage = {
     });
   },
 
-  // ---------- Read History ----------
-  async listReadIds(): Promise<string[]> {
-    const list = await kvGet<NativeReadEntry[]>('read_history', []);
-    return list.map((r) => r.articleId);
+  // ---------- Tiered Read History (Hot metadata + Warm Scheme B text + Cold uncompressed files) ----------
+  async writeColdHtml(articleId: string, html: string): Promise<void> {
+    try {
+      await Filesystem.writeFile({
+        path: coldHtmlRelPath(articleId),
+        data: html,
+        directory: Directory.Data,
+        encoding: Encoding.UTF8,
+        recursive: true,
+      });
+    } catch {
+      // ignore on web fallback
+    }
   },
 
-  async markRead(articleId: string, title: string, source: string): Promise<void> {
-    const list = await kvGet<NativeReadEntry[]>('read_history', []);
-    const filtered = list.filter((r) => r.articleId !== articleId);
-    filtered.unshift({ articleId, title, source, readAt: new Date().toISOString() });
-    await kvSet('read_history', filtered.slice(0, 2000));
+  async readColdHtml(articleId: string): Promise<string | null> {
+    try {
+      const res = await Filesystem.readFile({
+        path: coldHtmlRelPath(articleId),
+        directory: Directory.Data,
+        encoding: Encoding.UTF8,
+      });
+      return typeof res.data === 'string' ? res.data : null;
+    } catch {
+      return null;
+    }
+  },
+
+  async deleteColdHtml(articleId: string): Promise<void> {
+    try {
+      await Filesystem.deleteFile({ path: coldHtmlRelPath(articleId), directory: Directory.Data });
+    } catch {
+      // ignore
+    }
+  },
+
+  async writeColdImageBase64(sha1: string, ext: string, base64Data: string): Promise<void> {
+    try {
+      await Filesystem.writeFile({
+        path: coldImageRelPath(sha1, ext),
+        data: base64Data,
+        directory: Directory.Data,
+        recursive: true,
+      });
+    } catch {
+      // ignore
+    }
+  },
+
+  async readColdImageBase64(sha1: string, ext: string): Promise<string | null> {
+    try {
+      const res = await Filesystem.readFile({
+        path: coldImageRelPath(sha1, ext),
+        directory: Directory.Data,
+      });
+      return typeof res.data === 'string' ? res.data : null;
+    } catch {
+      return null;
+    }
+  },
+
+  async hasColdImage(sha1: string, ext: string): Promise<boolean> {
+    try {
+      await Filesystem.stat({ path: coldImageRelPath(sha1, ext), directory: Directory.Data });
+      return true;
+    } catch {
+      return false;
+    }
+  },
+
+  async listAllRawReadHistory(): Promise<StoredReadHistoryRow[]> {
+    await ensureHistoryMigrated();
+    const db = await openDb();
+    const tx = db.transaction('read_history', 'readonly');
+    const all = (await idbReq(tx.objectStore('read_history').getAll())) as StoredReadHistoryRow[];
+    all.sort((a, b) => (b.lastReadAt || '').localeCompare(a.lastReadAt || ''));
+    return all;
+  },
+
+  async listReadIds(): Promise<string[]> {
+    const all = await this.listAllRawReadHistory();
+    return all.map((r) => r.articleId);
+  },
+
+  async listReadHistory(opts?: {
+    q?: string;
+    fulltext?: boolean;
+    sourceId?: string;
+    weekKey?: string;
+    monthKey?: string;
+  }): Promise<ReadHistoryItem[]> {
+    let rows = await this.listAllRawReadHistory();
+    if (opts?.sourceId) {
+      rows = rows.filter((r) => r.sourceId === opts.sourceId);
+    }
+    if (opts?.weekKey) {
+      rows = rows.filter((r) => (r.weekKey || getIsoWeekKey(r.lastReadAt)) === opts.weekKey);
+    }
+    if (opts?.monthKey) {
+      rows = rows.filter((r) => getLocalMonthKey(r.lastReadAt) === opts.monthKey);
+    }
+    const q = (opts?.q || '').trim().toLowerCase();
+    if (q) {
+      const terms = q.split(/[\s,，]+/).filter(Boolean);
+      const matchMeta = (r: StoredReadHistoryRow) => {
+        const hay = `${r.title} ${r.source}`.toLowerCase();
+        return terms.every((t) => hay.includes(t));
+      };
+      if (!opts?.fulltext) {
+        rows = rows.filter(matchMeta);
+      } else {
+        const db = await openDb();
+        const tx = db.transaction('read_history_content', 'readonly');
+        const allContents = (await idbReq(tx.objectStore('read_history_content').getAll())) as ReadHistoryContent[];
+        const contentMap = new Map(allContents.map((c) => [c.articleId, c.contentText || '']));
+        rows = rows.filter((r) => {
+          if (matchMeta(r)) return true;
+          const body = (contentMap.get(r.articleId) || '').toLowerCase();
+          return Boolean(body) && terms.every((t) => body.includes(t));
+        });
+      }
+    }
+    return rows.map(storedToReadHistoryItem);
+  },
+
+  async markRead(
+    articleId: string,
+    title: string,
+    source: string,
+    extra?: { sourceId?: string; url?: string; publishedAt?: string; device?: string }
+  ): Promise<void> {
+    await ensureHistoryMigrated();
+    const id = String(articleId);
+    const now = new Date().toISOString();
+    const device = extra?.device || Capacitor.getPlatform();
+    const db = await openDb();
+    const tx = db.transaction('read_history', 'readwrite');
+    const store = tx.objectStore('read_history');
+    const existing = (await idbReq(store.get(id))) as StoredReadHistoryRow | undefined;
+    const devices = dedupe([...(existing?.devices || []), device]);
+    const next: StoredReadHistoryRow = {
+      articleId: id,
+      title: title || existing?.title || '',
+      sourceId: extra?.sourceId || existing?.sourceId || '',
+      source: source || existing?.source || '',
+      url: extra?.url || existing?.url || '',
+      publishedAt: extra?.publishedAt || existing?.publishedAt || '',
+      firstReadAt: existing?.firstReadAt || now,
+      lastReadAt: now,
+      readCount: (existing?.readCount || 0) + 1,
+      charCount: existing?.charCount || 0,
+      hasContent: Boolean(existing?.hasContent),
+      hasColdHtml: Boolean(existing?.hasColdHtml),
+      coldImages: existing?.coldImages || [],
+      coldImageBytes: existing?.coldImageBytes || 0,
+      coldPendingImages: Boolean(existing?.coldPendingImages),
+      devices,
+      weekKey: getIsoWeekKey(now),
+    };
+    store.put(next);
+    await new Promise<void>((res, rej) => {
+      tx.oncomplete = () => res();
+      tx.onerror = () => rej(tx.error);
+    });
+  },
+
+  async saveHistorySnapshot(input: {
+    articleId: string;
+    title: string;
+    sourceId?: string;
+    source: string;
+    url?: string;
+    publishedAt?: string;
+    contentText: string;
+    imageUrls: string[];
+    charCount: number;
+    coldHtml?: string | null;
+    coldImages?: ColdImageMeta[];
+    coldPendingImages?: boolean;
+    device?: string;
+  }): Promise<void> {
+    await ensureHistoryMigrated();
+    const id = String(input.articleId);
+    const now = new Date().toISOString();
+    const device = input.device || Capacitor.getPlatform();
+    if (input.coldHtml) {
+      await this.writeColdHtml(id, input.coldHtml);
+    }
+    const db = await openDb();
+    const tx = db.transaction(['read_history', 'read_history_content'], 'readwrite');
+    const hStore = tx.objectStore('read_history');
+    const cStore = tx.objectStore('read_history_content');
+    const existing = (await idbReq(hStore.get(id))) as StoredReadHistoryRow | undefined;
+    const existingContent = (await idbReq(cStore.get(id))) as ReadHistoryContent | undefined;
+
+    const mergedText =
+      input.contentText.length >= (existingContent?.contentText?.length || 0)
+        ? input.contentText
+        : existingContent?.contentText || input.contentText;
+    const mergedUrls = dedupe([...(existingContent?.imageUrls || []), ...(input.imageUrls || [])]);
+    if (mergedText || mergedUrls.length > 0) {
+      cStore.put({
+        articleId: id,
+        contentText: mergedText,
+        imageUrls: mergedUrls,
+        savedAt: now,
+      } satisfies ReadHistoryContent);
+    }
+
+    const coldImgs =
+      input.coldImages && input.coldImages.length > 0
+        ? input.coldImages
+        : existing?.coldImages || [];
+    const coldImgBytes = coldImgs.reduce((sum, img) => sum + (img.bytes || 0), 0);
+    const lastReadAt = existing?.lastReadAt || now;
+    const next: StoredReadHistoryRow = {
+      articleId: id,
+      title: input.title || existing?.title || '',
+      sourceId: input.sourceId || existing?.sourceId || '',
+      source: input.source || existing?.source || '',
+      url: input.url || existing?.url || '',
+      publishedAt: input.publishedAt || existing?.publishedAt || '',
+      firstReadAt: existing?.firstReadAt || lastReadAt,
+      lastReadAt,
+      readCount: existing?.readCount || 1,
+      charCount: Math.max(input.charCount, existing?.charCount || 0),
+      hasContent: Boolean(mergedText),
+      hasColdHtml: Boolean(input.coldHtml) || Boolean(existing?.hasColdHtml),
+      coldImages: coldImgs,
+      coldImageBytes: coldImgBytes,
+      coldPendingImages:
+        input.coldPendingImages !== undefined
+          ? input.coldPendingImages
+          : Boolean(existing?.coldPendingImages),
+      devices: dedupe([...(existing?.devices || []), device]),
+      weekKey: existing?.weekKey || getIsoWeekKey(lastReadAt),
+    };
+    hStore.put(next);
+    await new Promise<void>((res, rej) => {
+      tx.oncomplete = () => res();
+      tx.onerror = () => rej(tx.error);
+    });
+  },
+
+  async getHistoryContent(articleId: string): Promise<{
+    item: ReadHistoryItem | null;
+    content: ReadHistoryContent | null;
+    coldHtml: string | null;
+  }> {
+    await ensureHistoryMigrated();
+    const db = await openDb();
+    const tx = db.transaction(['read_history', 'read_history_content'], 'readonly');
+    const [row, content] = await Promise.all([
+      idbReq(tx.objectStore('read_history').get(articleId)) as Promise<StoredReadHistoryRow | undefined>,
+      idbReq(tx.objectStore('read_history_content').get(articleId)) as Promise<ReadHistoryContent | undefined>,
+    ]);
+    const coldHtml = row?.hasColdHtml ? await this.readColdHtml(articleId) : null;
+    return {
+      item: row ? storedToReadHistoryItem(row) : null,
+      content: content || null,
+      coldHtml,
+    };
+  },
+
+  async deleteReadHistoryItem(articleId: string): Promise<void> {
+    await ensureHistoryMigrated();
+    await this.deleteColdHtml(articleId);
+    const db = await openDb();
+    const tx = db.transaction(['read_history', 'read_history_content'], 'readwrite');
+    tx.objectStore('read_history').delete(articleId);
+    tx.objectStore('read_history_content').delete(articleId);
+    await new Promise<void>((res, rej) => {
+      tx.oncomplete = () => res();
+      tx.onerror = () => rej(tx.error);
+    });
   },
 
   async clearReadHistory(): Promise<void> {
-    await kvSet('read_history', []);
+    await ensureHistoryMigrated();
+    const db = await openDb();
+    const tx = db.transaction(['read_history', 'read_history_content', 'kv'], 'readwrite');
+    tx.objectStore('read_history').clear();
+    tx.objectStore('read_history_content').clear();
+    tx.objectStore('kv').put({ key: 'read_history', value: [] });
+    await new Promise<void>((res, rej) => {
+      tx.oncomplete = () => res();
+      tx.onerror = () => rej(tx.error);
+    });
+    try {
+      await Filesystem.rmdir({ path: 'history-cold', directory: Directory.Data, recursive: true });
+    } catch {
+      // ignore
+    }
+  },
+
+  async getColdStagingStats(): Promise<ColdStagingStats> {
+    const all = await this.listAllRawReadHistory();
+    let htmlCount = 0;
+    let contentCount = 0;
+    const uniqueImgs = new Map<string, number>();
+    for (const r of all) {
+      if (r.hasContent) contentCount++;
+      if (r.hasColdHtml) htmlCount++;
+      for (const img of r.coldImages || []) {
+        if (img.sha1 && !uniqueImgs.has(img.sha1)) {
+          uniqueImgs.set(img.sha1, img.bytes || 0);
+        }
+      }
+    }
+    let totalBytes = 0;
+    for (const b of uniqueImgs.values()) totalBytes += b;
+    return {
+      htmlCount,
+      imageCount: uniqueImgs.size,
+      totalBytes,
+      articleCount: all.length,
+      contentCount,
+    };
+  },
+
+  async clearColdStaging(articleIds?: string[]): Promise<{ freedBytes: number; clearedArticles: number }> {
+    const all = await this.listAllRawReadHistory();
+    const targetSet = articleIds ? new Set(articleIds) : null;
+    const keptImageHashes = new Set<string>();
+    const candidateDeleteImgs = new Map<string, { ext: string; bytes: number }>();
+    let clearedArticles = 0;
+
+    const db = await openDb();
+    const tx = db.transaction('read_history', 'readwrite');
+    const store = tx.objectStore('read_history');
+    for (const r of all) {
+      const shouldClear = !targetSet || targetSet.has(r.articleId);
+      if (shouldClear && (r.hasColdHtml || (r.coldImages && r.coldImages.length > 0))) {
+        clearedArticles++;
+        for (const img of r.coldImages || []) {
+          if (img.sha1) candidateDeleteImgs.set(img.sha1, { ext: img.ext, bytes: img.bytes || 0 });
+        }
+        store.put({
+          ...r,
+          hasColdHtml: false,
+          coldImages: [],
+          coldImageBytes: 0,
+        } satisfies StoredReadHistoryRow);
+        void this.deleteColdHtml(r.articleId);
+      } else {
+        for (const img of r.coldImages || []) {
+          if (img.sha1) keptImageHashes.add(img.sha1);
+        }
+      }
+    }
+    await new Promise<void>((res, rej) => {
+      tx.oncomplete = () => res();
+      tx.onerror = () => rej(tx.error);
+    });
+
+    let freedBytes = 0;
+    for (const [sha1, meta] of candidateDeleteImgs.entries()) {
+      if (!keptImageHashes.has(sha1)) {
+        freedBytes += meta.bytes;
+        try {
+          await Filesystem.deleteFile({ path: coldImageRelPath(sha1, meta.ext), directory: Directory.Data });
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return { freedBytes, clearedArticles };
+  },
+
+  async exportHistorySyncRecords(opts?: {
+    weekKey?: string;
+    monthKey?: string;
+    year?: string;
+    includeContent?: boolean;
+    includeColdHtml?: boolean;
+  }): Promise<HistorySyncRecord[]> {
+    let rows = await this.listAllRawReadHistory();
+    if (opts?.weekKey) {
+      rows = rows.filter((r) => (r.weekKey || getIsoWeekKey(r.lastReadAt)) === opts.weekKey);
+    }
+    if (opts?.monthKey) {
+      rows = rows.filter((r) => getLocalMonthKey(r.lastReadAt) === opts.monthKey);
+    }
+    if (opts?.year) {
+      rows = rows.filter((r) => (r.lastReadAt || '').startsWith(opts.year!));
+    }
+
+    const includeContent = opts?.includeContent !== false;
+    const contentMap = new Map<string, ReadHistoryContent>();
+    if (includeContent) {
+      const db = await openDb();
+      const tx = db.transaction('read_history_content', 'readonly');
+      const allContents = (await idbReq(tx.objectStore('read_history_content').getAll())) as ReadHistoryContent[];
+      for (const c of allContents) contentMap.set(c.articleId, c);
+    }
+
+    const out: HistorySyncRecord[] = [];
+    for (const r of rows) {
+      const c = contentMap.get(r.articleId);
+      const coldHtml = opts?.includeColdHtml && r.hasColdHtml ? await this.readColdHtml(r.articleId) : null;
+      out.push({
+        articleId: r.articleId,
+        title: r.title,
+        sourceId: r.sourceId,
+        source: r.source,
+        url: r.url,
+        publishedAt: r.publishedAt,
+        firstReadAt: r.firstReadAt || r.lastReadAt,
+        lastReadAt: r.lastReadAt,
+        readCount: r.readCount || 1,
+        charCount: r.charCount || 0,
+        devices: r.devices || [],
+        contentText: c?.contentText || '',
+        imageUrls: c?.imageUrls || [],
+        coldPendingImages: r.coldPendingImages,
+        coldHtml,
+        coldImages: r.coldImages || [],
+      });
+    }
+    return out;
+  },
+
+  async mergeHistorySyncRecords(
+    records: HistorySyncRecord[],
+    mode: 'merge' | 'replace' = 'merge'
+  ): Promise<{ mergedCount: number; contentCount: number }> {
+    await ensureHistoryMigrated();
+    if (mode === 'replace') {
+      await this.clearReadHistory();
+    }
+    const db = await openDb();
+    let mergedCount = 0;
+    let contentCount = 0;
+    const now = new Date().toISOString();
+
+    for (const rec of records) {
+      if (!rec?.articleId) continue;
+      if (rec.coldHtml) {
+        await this.writeColdHtml(String(rec.articleId), rec.coldHtml);
+      }
+      const tx = db.transaction(['read_history', 'read_history_content'], 'readwrite');
+      const hStore = tx.objectStore('read_history');
+      const cStore = tx.objectStore('read_history_content');
+      const id = String(rec.articleId);
+      const existing = (await idbReq(hStore.get(id))) as StoredReadHistoryRow | undefined;
+      const existingC = (await idbReq(cStore.get(id))) as ReadHistoryContent | undefined;
+
+      const lastReadAt =
+        !existing?.lastReadAt || (rec.lastReadAt && rec.lastReadAt > existing.lastReadAt)
+          ? rec.lastReadAt || existing?.lastReadAt || now
+          : existing.lastReadAt;
+      const firstReadAt =
+        !existing?.firstReadAt || (rec.firstReadAt && rec.firstReadAt < existing.firstReadAt)
+          ? rec.firstReadAt || rec.lastReadAt || existing?.firstReadAt || now
+          : existing.firstReadAt;
+
+      const mergedText =
+        (rec.contentText || '').length >= (existingC?.contentText?.length || 0)
+          ? rec.contentText || ''
+          : existingC?.contentText || '';
+      const mergedUrls = dedupe([...(existingC?.imageUrls || []), ...(rec.imageUrls || [])]);
+      if (mergedText || mergedUrls.length > 0) {
+        cStore.put({
+          articleId: id,
+          contentText: mergedText,
+          imageUrls: mergedUrls,
+          savedAt: now,
+        } satisfies ReadHistoryContent);
+        if (mergedText) contentCount++;
+      }
+
+      const imgMap = new Map<string, ColdImageMeta>();
+      for (const img of existing?.coldImages || []) if (img.sha1) imgMap.set(img.sha1, img);
+      for (const img of rec.coldImages || []) if (img.sha1) imgMap.set(img.sha1, img);
+      const mergedImgs = Array.from(imgMap.values());
+      const coldImageBytes = mergedImgs.reduce((s, x) => s + (x.bytes || 0), 0);
+
+      hStore.put({
+        articleId: id,
+        title: rec.title || existing?.title || '',
+        sourceId: rec.sourceId || existing?.sourceId || '',
+        source: rec.source || existing?.source || '',
+        url: rec.url || existing?.url || '',
+        publishedAt: rec.publishedAt || existing?.publishedAt || '',
+        firstReadAt,
+        lastReadAt,
+        readCount: Math.max(rec.readCount || 1, existing?.readCount || 1),
+        charCount: Math.max(rec.charCount || 0, existing?.charCount || 0, mergedText.replace(/\s+/g, '').length),
+        hasContent: Boolean(mergedText),
+        hasColdHtml: Boolean(rec.coldHtml) || Boolean(existing?.hasColdHtml),
+        coldImages: mergedImgs,
+        coldImageBytes,
+        coldPendingImages:
+          mergedImgs.length > 0
+            ? false
+            : Boolean(rec.coldPendingImages ?? existing?.coldPendingImages),
+        devices: dedupe([...(existing?.devices || []), ...(rec.devices || [])]),
+        weekKey: getIsoWeekKey(lastReadAt),
+      } satisfies StoredReadHistoryRow);
+
+      await new Promise<void>((res, rej) => {
+        tx.oncomplete = () => res();
+        tx.onerror = () => rej(tx.error);
+      });
+      mergedCount++;
+    }
+    return { mergedCount, contentCount };
+  },
+
+  async listColdWeeks(): Promise<ColdWeekSummary[]> {
+    const rows = await this.listAllRawReadHistory();
+    const db = await openDb();
+    const tx = db.transaction('cold_archives', 'readonly');
+    const archives = (await idbReq(tx.objectStore('cold_archives').getAll())) as StoredColdArchiveRow[];
+    const archiveMap = new Map(archives.map((a) => [a.weekKey, a]));
+
+    const weekMap = new Map<
+      string,
+      {
+        articleCount: number;
+        coldHtmlCount: number;
+        pendingImageArticles: number;
+        imgMap: Map<string, number>;
+        devices: Record<string, number>;
+      }
+    >();
+
+    for (const r of rows) {
+      const wk = r.weekKey || getIsoWeekKey(r.lastReadAt);
+      let entry = weekMap.get(wk);
+      if (!entry) {
+        entry = { articleCount: 0, coldHtmlCount: 0, pendingImageArticles: 0, imgMap: new Map(), devices: {} };
+        weekMap.set(wk, entry);
+      }
+      entry.articleCount++;
+      if (r.hasColdHtml) entry.coldHtmlCount++;
+      if (r.coldPendingImages) entry.pendingImageArticles++;
+      for (const img of r.coldImages || []) {
+        if (img.sha1 && !entry.imgMap.has(img.sha1)) entry.imgMap.set(img.sha1, img.bytes || 0);
+      }
+      for (const dev of r.devices || []) {
+        entry.devices[dev] = (entry.devices[dev] || 0) + 1;
+      }
+    }
+
+    return Array.from(weekMap.entries())
+      .sort(([a], [b]) => b.localeCompare(a))
+      .map(([weekKey, e]) => {
+        let stagingBytes = 0;
+        for (const b of e.imgMap.values()) stagingBytes += b;
+        const arch = archiveMap.get(weekKey);
+        return {
+          weekKey,
+          dateRange: getWeekDateRangeLabel(weekKey),
+          articleCount: e.articleCount,
+          coldHtmlCount: e.coldHtmlCount,
+          pendingImageArticles: e.pendingImageArticles,
+          imageCount: e.imgMap.size,
+          stagingBytes,
+          devices: e.devices,
+          archivedAt: arch?.archivedAt || null,
+          archiveFilename: arch?.filename || null,
+          archivePath: arch?.archivePath || null,
+        };
+      });
   },
 
   // ---------- JSON Backup ----------
   async exportBackup(): Promise<NativeBackupData> {
-    const [customGroups, pinnedGroups, officialGroupOverrides, favoriteFolders, favoriteArticles, readHistory] = await Promise.all([
-      this.listCustomGroups(),
-      this.listPinnedGroups(),
-      this.listOfficialGroupOverrides(),
-      this.ensureFolders(),
-      kvGet<StoredFavArticle[]>('favorite_articles', []),
-      kvGet<NativeReadEntry[]>('read_history', []),
-    ]);
+    const [customGroups, pinnedGroups, officialGroupOverrides, favoriteFolders, favoriteArticles, rawHistory] =
+      await Promise.all([
+        this.listCustomGroups(),
+        this.listPinnedGroups(),
+        this.listOfficialGroupOverrides(),
+        this.ensureFolders(),
+        kvGet<StoredFavArticle[]>('favorite_articles', []),
+        this.listAllRawReadHistory(),
+      ]);
 
     return {
       schemaVersion: 1,
@@ -1287,7 +1986,19 @@ export const nativeStorage = {
       customRssSources: await this.listCustomRssSources(),
       favoriteFolders,
       favoriteArticles: favoriteArticles.map(({ id: _id, ...rest }) => rest),
-      readHistory,
+      readHistory: rawHistory.map((r) => ({
+        articleId: r.articleId,
+        title: r.title,
+        source: r.source,
+        sourceId: r.sourceId,
+        url: r.url,
+        publishedAt: r.publishedAt,
+        firstReadAt: r.firstReadAt,
+        lastReadAt: r.lastReadAt,
+        readCount: r.readCount,
+        devices: r.devices,
+        readAt: r.lastReadAt,
+      })),
     };
   },
 
@@ -1312,7 +2023,7 @@ export const nativeStorage = {
         { id: 'default', name: '默认收藏', color: '#2563eb', createdAt: now, updatedAt: now },
       ]);
       await kvSet('favorite_articles', []);
-      await kvSet('read_history', []);
+      await this.clearReadHistory();
     }
 
     if (Array.isArray(payload.officialGroupOverrides)) {
@@ -1411,12 +2122,25 @@ export const nativeStorage = {
 
     let readHistory = 0;
     if (Array.isArray(payload.readHistory)) {
-      for (const r of payload.readHistory) {
-        if (r?.articleId) {
-          await this.markRead(String(r.articleId), String(r.title || ''), String(r.source || ''));
-          readHistory++;
-        }
-      }
+      const recs: HistorySyncRecord[] = payload.readHistory
+        .filter((r) => Boolean(r?.articleId))
+        .map((r) => ({
+          articleId: String(r.articleId),
+          title: String(r.title || ''),
+          sourceId: String(r.sourceId || ''),
+          source: String(r.source || ''),
+          url: String(r.url || ''),
+          publishedAt: String(r.publishedAt || ''),
+          firstReadAt: String(r.firstReadAt || r.readAt || now),
+          lastReadAt: String(r.lastReadAt || r.readAt || now),
+          readCount: Number(r.readCount || 1),
+          charCount: 0,
+          devices: Array.isArray(r.devices) ? r.devices : [],
+          contentText: '',
+          imageUrls: [],
+        }));
+      const res = await this.mergeHistorySyncRecords(recs, 'merge');
+      readHistory = res.mergedCount;
     }
 
     return { customGroups, pinnedGroups, favoriteFolders, favoriteArticles, readHistory };

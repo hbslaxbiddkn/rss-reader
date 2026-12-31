@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { ChevronRight, Menu, PanelLeftOpen } from 'lucide-react';
-import type { FontScale, OfflineGroupSummary, ThemeMode } from '../types';
+import type { ColdImageMode, FontScale, OfflineGroupSummary, ThemeMode } from '../types';
 import { api, formatBytes, getNativePlatform } from '../api/client';
 import { ConfirmModal } from './ConfirmModal';
 
@@ -9,6 +9,8 @@ interface SettingsViewProps {
   onChangeTheme: (t: ThemeMode) => void;
   fontScale: FontScale;
   onChangeFontScale: (f: FontScale) => void;
+  coldImageMode: ColdImageMode;
+  onChangeColdImageMode: (m: ColdImageMode) => void;
   offlineCacheGroups: OfflineGroupSummary[];
   onDeleteOfflineCacheGroup: (groupId: string, groupName: string) => Promise<void>;
   onClearAllOfflineCache: () => Promise<void>;
@@ -22,6 +24,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onChangeTheme,
   fontScale,
   onChangeFontScale,
+  coldImageMode,
+  onChangeColdImageMode,
   offlineCacheGroups,
   onDeleteOfflineCacheGroup,
   onClearAllOfflineCache,
@@ -215,6 +219,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
           </div>
 
+          {/* 浏览历史与冷图文 */}
+          <div className="settings-section-label">浏览历史与冷图文</div>
+          <div className="settings-group">
+            <div className="settings-row-stack">
+              <div className="settings-row-title">历史图文自动保存</div>
+              <div className="settings-segment" style={{ gridTemplateColumns: 'repeat(3, 1fr)' }}>
+                {(
+                  [
+                    ['wifi', '仅 Wi-Fi'],
+                    ['always', '始终保存'],
+                    ['off', '仅存纯文本'],
+                  ] as const
+                ).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    className={`settings-segment-btn ${coldImageMode === val ? 'active' : ''}`}
+                    onClick={() => onChangeColdImageMode(val)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <div className="settings-row-sub" style={{ marginTop: 4 }}>
+                {nativePlatform === 'ios'
+                  ? '每篇阅读都会自动保存纯文本（方案 B）；iOS 外出使用蜂窝流量时可切至「仅存纯文本」，回电脑端可一键补抓缺失图片。'
+                  : '每篇阅读都会自动保存纯文本（方案 B）；移动流量下仅存纯文本，回电脑端可一键补抓缺失图片并按周压缩归档。'}
+              </div>
+            </div>
+          </div>
+
           {/* 数据备份与阅读记录 */}
           <div className="settings-section-label">备份与记录</div>
           <div className="settings-group">
@@ -263,8 +298,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               className="settings-row"
               onClick={() =>
                 setConfirmState({
-                  title: '清空阅读记录',
-                  message: '确定清空全部已读标记吗？列表中的文章将重新显示为未读。',
+                  title: '清空浏览历史与阅读记录',
+                  message: '确定清空全部浏览历史及已读标记吗？列表中的文章将同步恢复为未读状态。',
                   confirmText: '确认清空',
                   action: onClearHistory,
                 })

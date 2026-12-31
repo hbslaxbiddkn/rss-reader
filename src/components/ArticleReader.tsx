@@ -5,6 +5,7 @@ import {
   Bookmark,
   Loader2,
   Newspaper,
+  RefreshCw,
   Share2,
   Type,
 } from 'lucide-react';
@@ -25,6 +26,8 @@ interface ArticleReaderProps {
   onCancelFavorite: () => void;
   onShareArticle: () => void;
   onBackMobile: () => void;
+  fallbackNotice?: string | null;
+  onRetryOnline?: () => void;
 }
 
 function pauseAllMedia(container: HTMLElement | null): void {
@@ -59,6 +62,8 @@ export const ArticleReader: React.FC<ArticleReaderProps> = ({
   onCancelFavorite,
   onShareArticle,
   onBackMobile,
+  fallbackNotice = null,
+  onRetryOnline,
 }) => {
   const readerPaneRef = useRef<HTMLElement | null>(null);
   const readerScrollRef = useRef<HTMLDivElement | null>(null);
@@ -339,6 +344,22 @@ export const ArticleReader: React.FC<ArticleReaderProps> = ({
                 </span>
               )}
             </div>
+
+            {fallbackNotice && (
+              <div className="reader-fallback-banner">
+                <span>{fallbackNotice}</span>
+                {onRetryOnline && (
+                  <button
+                    type="button"
+                    className="reader-fallback-retry"
+                    onClick={onRetryOnline}
+                  >
+                    <RefreshCw size={12} />
+                    <span>重试联网</span>
+                  </button>
+                )}
+              </div>
+            )}
 
             {sanitizedHtml ? (
               <div

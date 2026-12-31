@@ -1,23 +1,33 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { SystemBars, SystemBarsStyle } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
-import { Bookmark, Newspaper, Settings } from 'lucide-react';
+import { Bookmark, Clock, Newspaper, Settings } from 'lucide-react';
 import type {
   ActiveTab,
   ArticleDetail,
+  ColdImageMode,
   DownloadJob,
   FavoriteArticle,
   FavoriteFolder,
   FeedItem,
   FontScale,
+  HistoryFilter,
   MediaSource,
   NewsGroup,
   OfflineGroupSummary,
+  ReadHistoryItem,
   ThemeMode,
 } from './types';
 import { api, formatBytes, getNativePlatform, isNativeApp } from './api/client';
+import {
+  extractPlainTextAndImages,
+  isWifiConnection,
+  plainTextToArticleHtml,
+} from './utils/historyText';
 import { Sidebar } from './components/Sidebar';
 import { FeedList } from './components/FeedList';
+import { HistoryView } from './components/HistoryView';
+import { HistorySyncModal } from './components/HistorySyncModal';
 import { ArticleReader } from './components/ArticleReader';
 import { FavoritesView } from './components/FavoritesView';
 import { CustomGroupsView } from './components/CustomGroupsView';
@@ -37,6 +47,8 @@ const SESSION_KEY = 'rss_last_session_v1';
 const THEME_KEY = 'rss_theme';
 const FONT_KEY = 'rss_font';
 const SIDEBAR_COLLAPSED_KEY = 'rss_sidebar_collapsed';
+const COLD_IMAGE_MODE_KEY = 'rss_cold_image_mode';
+const HISTORY_ONLINE_TIMEOUT_MS = 6000;
 
 interface SessionSnapshot {
   groups: NewsGroup[];
@@ -133,6 +145,10 @@ export default function App() {
   const [fontScale, setFontScale] = useState<FontScale>(
     () => (localStorage.getItem(FONT_KEY) as FontScale) || 'md'
   );
+  const [coldImageMode, setColdImageMode] = useState<ColdImageMode>(() => {
+    const saved = localStorage.getItem(COLD_IMAGE_MODE_KEY);
+    return saved === 'wifi' || saved === 'always' || saved === 'off' ? saved : 'wifi';
+  });
 
   // Navigation & Responsive UI
   const [activeTab, setActiveTab] = useState<ActiveTab>('feed');
@@ -166,9 +182,15 @@ export default function App() {
   const [articleDetail, setArticleDetail] = useState<ArticleDetail | null>(null);
   const [articleLoading, setArticleLoading] = useState(false);
   const [articleError, setArticleError] = useState<string | null>(null);
+  const [articleFallbackNotice, setArticleFallbackNotice] = useState<string | null>(null);
+  const retryHistoryItemRef = useRef<ReadHistoryItem | null>(null);
 
-  // Read History
+  // Read History (Hot metadata + Warm Scheme B + Cold staging)
   const [readIds, setReadIds] = useState<Set<string>>(new Set());
+  const [historyItems, setHistoryItems] = useState<ReadHistoryItem[]>([]);
+  const [historyFilter, setHistoryFilter] = useState<HistoryFilter>({ kind: 'all' });
+  const [historySyncModalOpen, setHistorySyncModalOpen] = useState(false);
+  const [historyScrollTopTick, setHistoryScrollTopTick] = useState(0);
 
   // Favorites State (Tab 2: 收藏 — automatically downloads full text + images locally)
   const [favoriteFolders, setFavoriteFolders] = useState<FavoriteFolder[]>([]);
@@ -345,6 +367,10 @@ export default function App() {
     localStorage.setItem(SIDEBAR_COLLAPSED_KEY, sidebarCollapsed ? '1' : '0');
   }, [sidebarCollapsed]);
 
+  useEffect(() => {
+    localStorage.setItem(COLD_IMAGE_MODE_KEY, coldImageMode);
+  }, [coldImageMode]);
+
   // Desktop keyboard shortcut: Ctrl+B / Cmd+B toggles sidebar collapse
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -393,6 +419,8 @@ export default function App() {
     void CapApp.addListener('backButton', () => {
       if (deleteRssTarget) {
         setDeleteRssTarget(null);
+      } else if (historySyncModalOpen) {
+        setHistorySyncModalOpen(false);
       } else if (addRssModalOpen) {
         setAddRssModalOpen(false);
       } else if (cacheModalGroup) {
@@ -420,6 +448,7 @@ export default function App() {
     };
   }, [
     deleteRssTarget,
+    historySyncModalOpen,
     addRssModalOpen,
     cacheModalGroup,
     favoriteModalOpen,
@@ -528,6 +557,49 @@ export default function App() {
     setOfflineCacheIds(new Set(res.offlineArticleIds));
     return res.items;
   }, []);
+
+  const refreshHistory = useCallback(async () => {
+    try {
+      const res = await api.getReadHistory({ full: true });
+      setReadIds(new Set(res.ids));
+      if (Array.isArray(res.items)) {
+        setHistoryItems(res.items);
+      }
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
+  const shouldSaveColdImagesNow = useCallback(() => {
+    if (coldImageMode === 'off') return false;
+    if (coldImageMode === 'always') return true;
+    return !isNativeApp() || isWifiConnection();
+  }, [coldImageMode]);
+
+  const captureHistorySnapshot = useCallback(
+    (detail: ArticleDetail) => {
+      if (!detail?.id || !detail.content) return;
+      const { contentText, imageUrls, charCount } = extractPlainTextAndImages(detail.content, detail.url);
+      if (!contentText && imageUrls.length === 0) return;
+      const saveColdImages = shouldSaveColdImagesNow();
+      void api
+        .saveHistorySnapshot({
+          articleId: detail.id,
+          title: detail.title,
+          sourceId: detail.sourceId,
+          source: detail.source,
+          url: detail.url,
+          publishedAt: detail.date,
+          contentText,
+          imageUrls,
+          charCount,
+          rawHtml: detail.content,
+          saveColdImages,
+        })
+        .catch(() => undefined);
+    },
+    [shouldSaveColdImagesNow]
+  );
 
   // Load feed for current scope:
   // - In a media group or single media, keyword search strictly scans that media stream (fast, no 15s global scan)
@@ -706,12 +778,14 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentScopeKey, groups.length > 0]);
 
-  // Sync favorite articles when tab/folder changes or when background image hydration finishes
+  // Sync favorite articles & history list when switching tabs
   useEffect(() => {
     if (activeTab === 'favorites') {
       void api.getFavoriteArticles(selectedFavFolderId).then((res) => setFavoriteArticles(res.items));
+    } else if (activeTab === 'history') {
+      void refreshHistory();
     }
-  }, [activeTab, selectedFavFolderId]);
+  }, [activeTab, selectedFavFolderId, refreshHistory]);
 
   useEffect(() => {
     const onAssetsUpdated = () => {
@@ -767,6 +841,8 @@ export default function App() {
       setMobileReaderOpen(true);
       setArticleLoading(true);
       setArticleError(null);
+      setArticleFallbackNotice(null);
+      retryHistoryItemRef.current = null;
 
       setReadIds((prev) => {
         if (prev.has(meta.id)) return prev;
@@ -774,7 +850,16 @@ export default function App() {
         next.add(meta.id);
         return next;
       });
-      void api.markRead({ articleId: meta.id, title: meta.title, source: meta.source || '' }).catch(() => undefined);
+      void api
+        .markRead({
+          articleId: meta.id,
+          title: meta.title,
+          source: meta.source || '',
+          sourceId: meta.sourceId || '',
+          url: meta.url || '',
+          publishedAt: meta.date || '',
+        })
+        .catch(() => undefined);
 
       try {
         const res = await api.getArticle(meta.id, {
@@ -782,18 +867,21 @@ export default function App() {
           groupId: opts?.groupId,
         });
         if (articleReqGenRef.current !== reqGen) return;
-        setArticleDetail({
+        const mergedDetail: ArticleDetail = {
           ...res.item,
           title: res.item.title || meta.title,
+          sourceId: res.item.sourceId || meta.sourceId || '',
           source: res.item.source || meta.source || '',
           date: res.item.date || meta.date || '',
           url: res.item.url || meta.url || '',
           img: res.item.img || meta.img || '',
-        });
+        };
+        setArticleDetail(mergedDetail);
+        captureHistorySnapshot(mergedDetail);
       } catch (err) {
         if (articleReqGenRef.current !== reqGen) return;
         if (opts?.fallbackHtml) {
-          setArticleDetail({
+          const fallbackDetail: ArticleDetail = {
             id: meta.id,
             title: meta.title,
             sourceId: meta.sourceId || '',
@@ -803,7 +891,9 @@ export default function App() {
             img: meta.img || '',
             content: opts.fallbackHtml,
             isOffline: true,
-          });
+          };
+          setArticleDetail(fallbackDetail);
+          captureHistorySnapshot(fallbackDetail);
         } else {
           setArticleDetail(null);
           setArticleError(err instanceof Error ? err.message : String(err));
@@ -814,8 +904,136 @@ export default function App() {
         }
       }
     },
-    []
+    [captureHistorySnapshot]
   );
+
+  // Open an article from History: online-first with strict 6-second timeout -> Scheme B plain-text fallback
+  const openHistoryArticle = useCallback(
+    async (item: ReadHistoryItem, forceOnlineRetry = false) => {
+      const reqGen = ++articleReqGenRef.current;
+      setSelectedArticleId(item.articleId);
+      setArticleDetail((prev) => (prev && prev.id === item.articleId ? prev : null));
+      setMobileReaderOpen(true);
+      setArticleLoading(true);
+      setArticleError(null);
+      setArticleFallbackNotice(null);
+      retryHistoryItemRef.current = item;
+
+      const loadLocalFallback = async (reason: string) => {
+        try {
+          const local = await api.getHistoryContent(item.articleId);
+          if (articleReqGenRef.current !== reqGen) return;
+          const plainText = local.content?.contentText || '';
+          if (plainText.trim()) {
+            setArticleDetail({
+              id: item.articleId,
+              title: item.title,
+              sourceId: item.sourceId,
+              source: item.source,
+              date: item.publishedAt || item.lastReadAt,
+              url: item.url,
+              content: plainTextToArticleHtml(plainText),
+              isOffline: true,
+            });
+            setArticleFallbackNotice(reason);
+            return;
+          }
+          if (local.coldHtml && local.coldHtml.trim()) {
+            setArticleDetail({
+              id: item.articleId,
+              title: item.title,
+              sourceId: item.sourceId,
+              source: item.source,
+              date: item.publishedAt || item.lastReadAt,
+              url: item.url,
+              content: local.coldHtml,
+              isOffline: true,
+            });
+            setArticleFallbackNotice(reason);
+            return;
+          }
+          setArticleDetail(null);
+          setArticleError(`${reason}，且该条历史尚未保存本地全文快照`);
+        } catch (e) {
+          if (articleReqGenRef.current !== reqGen) return;
+          setArticleDetail(null);
+          setArticleError(e instanceof Error ? e.message : String(e));
+        }
+      };
+
+      const isOfflineNow = !forceOnlineRetry && typeof navigator !== 'undefined' && navigator.onLine === false;
+      if (isOfflineNow) {
+        await loadLocalFallback('当前处于离线状态，已切换本地纯文本快照');
+        if (articleReqGenRef.current === reqGen) setArticleLoading(false);
+        return;
+      }
+
+      let timeoutHandle: number | null = null;
+      try {
+        const res = await Promise.race([
+          api.getArticle(item.articleId),
+          new Promise<never>((_resolve, reject) => {
+            timeoutHandle = window.setTimeout(() => reject(new Error('HISTORY_TIMEOUT_6S')), HISTORY_ONLINE_TIMEOUT_MS);
+          }),
+        ]);
+        if (timeoutHandle !== null) window.clearTimeout(timeoutHandle);
+        if (articleReqGenRef.current !== reqGen) return;
+
+        if (res.item && res.item.content && res.item.content.trim()) {
+          const loaded: ArticleDetail = {
+            ...res.item,
+            title: res.item.title || item.title,
+            sourceId: res.item.sourceId || item.sourceId,
+            source: res.item.source || item.source,
+            date: res.item.date || item.publishedAt || item.lastReadAt,
+            url: res.item.url || item.url,
+          };
+          setArticleDetail(loaded);
+          setArticleFallbackNotice(null);
+          captureHistorySnapshot(loaded);
+        } else {
+          await loadLocalFallback('原文正文为空或已下线，已切换本地纯文本快照');
+        }
+      } catch (err) {
+        if (timeoutHandle !== null) window.clearTimeout(timeoutHandle);
+        if (articleReqGenRef.current !== reqGen) return;
+        const timedOut = err instanceof Error && err.message === 'HISTORY_TIMEOUT_6S';
+        await loadLocalFallback(
+          timedOut
+            ? '联网加载超时（6 秒），已自动切换本地纯文本快照'
+            : '网络异常或原文已失效，已自动切换本地纯文本快照'
+        );
+      } finally {
+        if (articleReqGenRef.current === reqGen) {
+          setArticleLoading(false);
+        }
+      }
+    },
+    [captureHistorySnapshot]
+  );
+
+  const handleDeleteHistoryItem = useCallback(
+    async (articleId: string) => {
+      await api.deleteReadHistoryItem(articleId);
+      setHistoryItems((prev) => prev.filter((it) => it.articleId !== articleId));
+      setReadIds((prev) => {
+        if (!prev.has(articleId)) return prev;
+        const next = new Set(prev);
+        next.delete(articleId);
+        return next;
+      });
+      showToast('已删除该条历史，文章已恢复未读状态');
+    },
+    [showToast]
+  );
+
+  const handleClearAllHistory = useCallback(async () => {
+    await api.clearReadHistory();
+    setHistoryItems([]);
+    setReadIds(new Set());
+    setHistoryFilter({ kind: 'all' });
+    showToast('已清空全部浏览历史，列表已恢复未读状态');
+  }, [showToast]);
 
   // Derived objects
   const selectedGroup = useMemo(
@@ -1074,7 +1292,7 @@ export default function App() {
       refreshGroups(),
       refreshSources(),
       refreshFavorites(),
-      api.getReadHistory().then((r) => setReadIds(new Set(r.ids))),
+      refreshHistory(),
     ]);
     showToast(
       `备份导入完成：分组 ${res.summary.customGroups}，收藏夹 ${res.summary.favoriteFolders}，收藏文章 ${res.summary.favoriteArticles}`
@@ -1094,6 +1312,7 @@ export default function App() {
         : groupEditor.returnTab
       : activeTab;
   const showFeedPane = effectiveBaseTab === 'feed';
+  const showHistoryPane = effectiveBaseTab === 'history';
   const showFavoritesPane = effectiveBaseTab === 'favorites';
   const showSettingsPane = effectiveBaseTab === 'settings';
 
@@ -1104,6 +1323,7 @@ export default function App() {
       !favoriteModalOpen &&
       !cacheModalGroup &&
       !addRssModalOpen &&
+      !historySyncModalOpen &&
       !deleteRssTarget,
     drawerOpen,
     onOpen: () => setDrawerOpen(true),
@@ -1112,7 +1332,7 @@ export default function App() {
 
   // Native iOS-style left-edge interactive swipe-back for article reader and group editor
   const noBlockingModal =
-    !favoriteModalOpen && !cacheModalGroup && !addRssModalOpen && !deleteRssTarget;
+    !favoriteModalOpen && !cacheModalGroup && !addRssModalOpen && !historySyncModalOpen && !deleteRssTarget;
 
   useMobileSwipeBack({
     enabled: mobileReaderOpen && !isWideMiddle && !drawerOpen && noBlockingModal,
@@ -1193,6 +1413,12 @@ export default function App() {
             setMobileReaderOpen(false);
           }}
           favoriteCount={totalFavoriteCount}
+          historyItems={historyItems}
+          historyFilter={historyFilter}
+          onSelectHistoryFilter={(f) => {
+            setHistoryFilter(f);
+            setMobileReaderOpen(false);
+          }}
           metadataLoading={metadataLoading}
           metadataError={metadataError}
           onRetryMetadata={() => void ensureMetadataLoaded({ force: true, silent: false })}
@@ -1232,6 +1458,22 @@ export default function App() {
             onGlobalKeywordSearch={(kw) => setActiveSearchKeyword(kw)}
             activeSearchKeyword={activeSearchKeyword}
             onClearSearchKeyword={() => setActiveSearchKeyword('')}
+          />
+        )}
+
+        {showHistoryPane && (
+          <HistoryView
+            items={historyItems}
+            groups={groups}
+            filter={historyFilter}
+            onChangeFilter={setHistoryFilter}
+            selectedArticleId={selectedArticleId}
+            onSelectItem={(it) => void openHistoryArticle(it, false)}
+            onDeleteItem={handleDeleteHistoryItem}
+            onClearAll={handleClearAllHistory}
+            onOpenSyncModal={() => setHistorySyncModalOpen(true)}
+            onOpenDrawer={handleOpenSidebar}
+            scrollTopTrigger={historyScrollTopTick}
           />
         )}
 
@@ -1296,6 +1538,8 @@ export default function App() {
             onChangeTheme={setTheme}
             fontScale={fontScale}
             onChangeFontScale={setFontScale}
+            coldImageMode={coldImageMode}
+            onChangeColdImageMode={setColdImageMode}
             offlineCacheGroups={offlineCacheGroups}
             onDeleteOfflineCacheGroup={async (gid, gname) => {
               await api.deleteOfflineGroup(gid);
@@ -1308,11 +1552,7 @@ export default function App() {
               showToast('已清空全部离线缓存');
             }}
             onImportBackup={handleImportBackup}
-            onClearHistory={async () => {
-              await api.clearReadHistory();
-              setReadIds(new Set());
-              showToast('已清空阅读记录');
-            }}
+            onClearHistory={handleClearAllHistory}
             onOpenDrawer={handleOpenSidebar}
           />
         )}
@@ -1332,11 +1572,21 @@ export default function App() {
             onCancelFavorite={() => void handleCancelCurrentFavorite()}
             onShareArticle={() => void handleShareArticle()}
             onBackMobile={() => setMobileReaderOpen(false)}
+            fallbackNotice={articleFallbackNotice}
+            onRetryOnline={
+              retryHistoryItemRef.current
+                ? () => {
+                    if (retryHistoryItemRef.current) {
+                      void openHistoryArticle(retryHistoryItemRef.current, true);
+                    }
+                  }
+                : undefined
+            }
           />
         )}
       </div>
 
-      {/* Mobile Bottom Navigation (stays mounted beneath overlay detail/subpage for live swipe-back preview) */}
+      {/* Mobile Bottom Navigation (4 Tabs: 新闻 / 历史 / 收藏 / 设置) */}
       <nav className="mobile-bottom-nav" aria-label="移动端底部导航">
           <button
             type="button"
@@ -1345,6 +1595,21 @@ export default function App() {
           >
             <Newspaper size={getNativePlatform() === 'ios' ? 18 : 19} />
             <span>新闻</span>
+          </button>
+          <button
+            type="button"
+            className={`mobile-nav-btn ${activeTab === 'history' ? 'active' : ''}`}
+            onClick={() => {
+              if (activeTab === 'history' && !mobileReaderOpen) {
+                setHistoryScrollTopTick((n) => n + 1);
+              } else {
+                setActiveTab('history');
+                setMobileReaderOpen(false);
+              }
+            }}
+          >
+            <Clock size={getNativePlatform() === 'ios' ? 18 : 19} />
+            <span>历史</span>
           </button>
           <button
             type="button"
@@ -1371,6 +1636,13 @@ export default function App() {
         </nav>
 
       {/* Modals */}
+      {historySyncModalOpen && (
+        <HistorySyncModal
+          onClose={() => setHistorySyncModalOpen(false)}
+          onHistoryChanged={refreshHistory}
+          onToast={showToast}
+        />
+      )}
       {favoriteModalOpen && articleDetail && (
         <FavoriteModal
           article={articleDetail}
