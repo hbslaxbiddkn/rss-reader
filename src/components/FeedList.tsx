@@ -12,7 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import type { DownloadJob, FeedItem, MediaSource, NewsGroup } from '../types';
-import { formatBytes, formatRelativeTime, resolveDisplayImage } from '../api/client';
+import { formatBytes, formatCjkSpacing, formatRelativeTime, resolveDisplayImage } from '../api/client';
 import { useScrollHideSearch } from '../hooks/useScrollHideSearch';
 import { useVirtualList } from '../hooks/useVirtualList';
 
@@ -46,10 +46,10 @@ const FeedCardRow = memo<FeedCardRowProps>(
         onClick={handleClick}
       >
         <div className="feed-card-body">
-          <div className="feed-card-title">{item.title}</div>
+          <div className="feed-card-title">{formatCjkSpacing(item.title)}</div>
           <div className="feed-card-meta">
             {!isRead && <span className="unread-dot" />}
-            <span>{item.source || '未知来源'}</span>
+            <span>{formatCjkSpacing(item.source || '未知来源')}</span>
             <span>·</span>
             <span>{formatRelativeTime(item.date)}</span>
             {isFav && (

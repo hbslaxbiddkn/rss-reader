@@ -471,10 +471,17 @@ export function formatRelativeTime(iso: string): string {
   if (Number.isNaN(d.getTime())) return iso;
   const diffSec = Math.floor((Date.now() - d.getTime()) / 1000);
   if (diffSec < 60) return '刚刚';
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}分钟前`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}小时前`;
-  if (diffSec < 86400 * 7) return `${Math.floor(diffSec / 86400)}天前`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  if (diffSec < 86400 * 7) return `${Math.floor(diffSec / 86400)} 天前`;
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+export function formatCjkSpacing(text: string): string {
+  if (!text) return '';
+  return text
+    .replace(/([\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff])([A-Za-z0-9])/g, '$1 $2')
+    .replace(/([A-Za-z0-9%])([\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff])/g, '$1 $2');
 }
 
 export function formatDateTime(iso: string): string {
@@ -500,10 +507,10 @@ export function formatCombinedTime(iso: string): string {
       diffSec < 60
         ? '刚刚'
         : diffSec < 3600
-          ? `${Math.floor(diffSec / 60)}分钟前`
+          ? `${Math.floor(diffSec / 60)} 分钟前`
           : diffSec < 86400
-            ? `${Math.floor(diffSec / 3600)}小时前`
-            : `${Math.floor(diffSec / 86400)}天前`;
+            ? `${Math.floor(diffSec / 3600)} 小时前`
+            : `${Math.floor(diffSec / 86400)} 天前`;
     return `${exact} · ${rel}`;
   }
   return exact;

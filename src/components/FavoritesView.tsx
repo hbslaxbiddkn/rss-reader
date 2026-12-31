@@ -13,7 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import type { FavoriteArticle, FavoriteFolder } from '../types';
-import { api, formatBytes, formatRelativeTime, resolveDisplayImage } from '../api/client';
+import { api, formatBytes, formatCjkSpacing, formatRelativeTime, resolveDisplayImage } from '../api/client';
 import { ConfirmModal } from './ConfirmModal';
 import { SwipeSelectableItem, useSlideMultiSelect } from './SwipeSelectableList';
 import { useScrollHideSearch } from '../hooks/useScrollHideSearch';
@@ -429,11 +429,11 @@ export const FavoritesView: React.FC<FavoritesViewProps> = ({
                 }
               >
                 <div className="feed-card-body">
-                  <div className="feed-card-title">{fav.title}</div>
+                  <div className="feed-card-title">{formatCjkSpacing(fav.title)}</div>
                   <div className="feed-card-meta">
                     <span>{fav.folderName}</span>
                     <span>·</span>
-                    <span>{fav.source || '未知来源'}</span>
+                    <span>{formatCjkSpacing(fav.source || '未知来源')}</span>
                     <span>·</span>
                     <span>{formatRelativeTime(fav.date || fav.createdAt)}</span>
                     {fav.totalBytes > 0 && (

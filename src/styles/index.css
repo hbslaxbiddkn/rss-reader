@@ -14,6 +14,8 @@
   --text-primary: #18181b;
   --text-secondary: #52525b;
   --text-muted: #8c8c96;
+  --feed-title-color: #222226;
+  --feed-meta-color: #9898a2;
 
   --accent: #18181b;
   --accent-hover: #27272a;
@@ -76,6 +78,8 @@
   --text-primary: #2b241b;
   --text-secondary: #5e5343;
   --text-muted: #8c7f6c;
+  --feed-title-color: #2b241b;
+  --feed-meta-color: #948875;
 
   --accent: #3d3122;
   --accent-hover: #241c13;
@@ -110,6 +114,8 @@
   --text-primary: #e5e7eb;
   --text-secondary: #a1a7b3;
   --text-muted: #6f7582;
+  --feed-title-color: #e5e7eb;
+  --feed-meta-color: #7b818f;
 
   --accent: #e5e7eb;
   --accent-hover: #ffffff;
@@ -806,16 +812,27 @@ input[type='search']::-webkit-search-results-decoration {
 
 /* ---------- Feed Card (clean hairline editorial list) ---------- */
 .feed-card {
+  position: relative;
   display: flex;
   gap: 12px;
   padding: 15px 16px;
   border: none;
-  border-bottom: 1px solid var(--border-subtle);
   cursor: pointer;
   text-align: left;
   width: 100%;
   background: var(--bg-surface);
   contain: layout style paint;
+}
+
+.feed-card::after {
+  content: '';
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 0;
+  height: 1px;
+  background: var(--border-subtle);
+  pointer-events: none;
 }
 
 @media (hover: hover) {
@@ -829,7 +846,7 @@ input[type='search']::-webkit-search-results-decoration {
 }
 
 .feed-card.read .feed-card-title {
-  color: var(--text-muted);
+  color: var(--feed-meta-color, var(--text-muted));
 }
 
 .feed-card-body {
@@ -844,7 +861,7 @@ input[type='search']::-webkit-search-results-decoration {
   font-size: var(--text-md);
   font-weight: 400;
   line-height: 1.48;
-  color: var(--text-primary);
+  color: var(--feed-title-color, var(--text-primary));
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
@@ -857,7 +874,7 @@ input[type='search']::-webkit-search-results-decoration {
   flex-wrap: wrap;
   gap: 6px;
   font-size: var(--text-xs);
-  color: var(--text-muted);
+  color: var(--feed-meta-color, var(--text-muted));
 }
 
 .unread-dot {
@@ -1578,13 +1595,15 @@ input[type='search']::-webkit-search-results-decoration {
     border-right: none;
   }
   .feed-card-title {
-    font-weight: 600;
+    font-size: 16px;
+    font-weight: 400;
+    line-height: 1.5;
   }
   .feed-card.read .feed-card-title {
-    font-weight: 500;
+    font-weight: 400;
   }
   .feed-card-meta {
-    font-weight: 500;
+    font-weight: 400;
   }
   .app-shell:not(.reader-open) .reader-pane {
     display: none;
@@ -1732,13 +1751,28 @@ html[data-platform='ios'] .reader-toolbar {
 .swipe-row {
   position: relative;
   overflow: hidden;
-  border-bottom: 1px solid var(--border-subtle);
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
   contain: layout style paint;
   content-visibility: auto;
   contain-intrinsic-size: auto 92px;
+}
+
+.swipe-row::after {
+  content: '';
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 0;
+  height: 1px;
+  background: var(--border-subtle);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.swipe-row .feed-card::after {
+  display: none;
 }
 
 .swipe-actions-tray {

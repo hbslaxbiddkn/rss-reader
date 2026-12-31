@@ -9,7 +9,7 @@ import {
   Type,
 } from 'lucide-react';
 import type { ArticleDetail, FontScale } from '../types';
-import { formatDateTime, isNativeApp } from '../api/client';
+import { formatCjkSpacing, formatDateTime, isNativeApp } from '../api/client';
 
 interface ArticleReaderProps {
   article: ArticleDetail | null;
@@ -320,9 +320,9 @@ export const ArticleReader: React.FC<ArticleReaderProps> = ({
           </div>
         ) : article ? (
           <article className="reader-article">
-            <h1 className="reader-title">{article.title}</h1>
+            <h1 className="reader-title">{formatCjkSpacing(article.title)}</h1>
             <div className="reader-meta">
-              <span>{article.source || '未知媒体'}</span>
+              <span>{formatCjkSpacing(article.source || '未知媒体')}</span>
               <span>·</span>
               <span>{formatDateTime(article.date)}</span>
               {article.url && (
