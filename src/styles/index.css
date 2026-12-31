@@ -14,7 +14,7 @@
   --text-primary: #18181b;
   --text-secondary: #52525b;
   --text-muted: #8c8c96;
-  --feed-title-color: #222226;
+  --feed-title-color: #18181b;
   --feed-meta-color: #9898a2;
 
   --accent: #18181b;
@@ -795,9 +795,6 @@ input[type='search']::-webkit-search-results-decoration {
   overscroll-behavior: none;
   -webkit-overflow-scrolling: touch;
   contain: layout style;
-  transform: translateZ(0);
-  -webkit-backface-visibility: hidden;
-  backface-visibility: hidden;
 }
 
 .ptr-indicator {
@@ -823,7 +820,7 @@ input[type='search']::-webkit-search-results-decoration {
   text-align: left;
   width: 100%;
   background: var(--bg-surface);
-  contain: layout style paint;
+  contain: layout style;
 }
 
 .feed-card::after {
