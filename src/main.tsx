@@ -1,7 +1,10 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
+import { getNativePlatform } from './api/client';
 import './styles/index.css';
+
+document.documentElement.dataset.platform = getNativePlatform();
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker
